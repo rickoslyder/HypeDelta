@@ -20,6 +20,7 @@
     ],
     "paths": {
       "@/*": ["./src/*"],
+      "@hypedelta/core": ["../../src/core/index.ts"],
       "@hypedelta/types": ["../../src/types.ts"],
       "@hypedelta/storage": ["../../src/storage.ts"]
     }

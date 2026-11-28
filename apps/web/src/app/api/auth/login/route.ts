@@ -1,10 +1,26 @@
 import { NextRequest, NextResponse } from "next/server";
 import { generateAuthToken, verifyAdminPassword } from "@/lib/auth";
 
-// Simple rate limiting - track failed attempts per IP
+// Bounded in-memory rate limiting - track failed attempts per IP
 const failedAttempts = new Map<string, { count: number; lastAttempt: number }>();
 const RATE_LIMIT_WINDOW = 60 * 1000; // 1 minute
 const MAX_FAILED_ATTEMPTS = 5;
+const MAX_TRACKED_IPS = 10_000;
+
+function pruneRateLimitMap(now: number): void {
+  if (failedAttempts.size < MAX_TRACKED_IPS) return;
+  for (const [key, record] of failedAttempts) {
+    if (now - record.lastAttempt > RATE_LIMIT_WINDOW) {
+      failedAttempts.delete(key);
+    }
+  }
+  // If still above cap (active flood), evict oldest inserted entries
+  while (failedAttempts.size >= MAX_TRACKED_IPS) {
+    const oldestKey = failedAttempts.keys().next().value;
+    if (oldestKey === undefined) break;
+    failedAttempts.delete(oldestKey);
+  }
+}
 
 function checkRateLimit(ip: string): boolean {
   const now = Date.now();
@@ -12,7 +28,6 @@ function checkRateLimit(ip: string): boolean {
 
   if (!record) return true;
 
-  // Reset if window has passed
   if (now - record.lastAttempt > RATE_LIMIT_WINDOW) {
     failedAttempts.delete(ip);
     return true;
@@ -23,6 +38,7 @@ function checkRateLimit(ip: string): boolean {
 
 function recordFailedAttempt(ip: string): void {
   const now = Date.now();
+  pruneRateLimitMap(now);
   const record = failedAttempts.get(ip);
 
   if (!record || now - record.lastAttempt > RATE_LIMIT_WINDOW) {
@@ -38,12 +54,11 @@ function clearFailedAttempts(ip: string): void {
 
 export async function POST(request: NextRequest) {
   try {
-    // Get client IP for rate limiting
-    const ip = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim()
-      || request.headers.get("x-real-ip")
-      || "unknown";
+    const ip =
+      request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
+      request.headers.get("x-real-ip") ||
+      "unknown";
 
-    // Check rate limit
     if (!checkRateLimit(ip)) {
       return NextResponse.json(
         { error: "Too many failed attempts. Please wait before trying again." },
@@ -51,7 +66,17 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const { password } = await request.json();
+    let password: unknown;
+    try {
+      const body: unknown = await request.json();
+      password =
+        body && typeof body === "object" && !Array.isArray(body)
+          ? (body as { password?: unknown }).password
+          : undefined;
+    } catch {
+      return NextResponse.json({ error: "Invalid JSON request body" }, { status: 400 });
+    }
+
     const expectedPassword = process.env.ADMIN_PASSWORD;
 
     // Fail closed: admin access must be explicitly configured.
@@ -62,7 +87,6 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Check password (constant-time comparison)
     if (typeof password !== "string" || !(await verifyAdminPassword(password))) {
       recordFailedAttempt(ip);
       return NextResponse.json(
@@ -71,14 +95,10 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Clear failed attempts on success
     clearFailedAttempts(ip);
 
-    // Generate secure token (HMAC-signed with the password as key; the token
-    // never contains the password itself)
     const token = await generateAuthToken(expectedPassword);
 
-    // Set auth cookie with secure token
     const response = NextResponse.json({ success: true });
     response.cookies.set("admin-auth", token, {
       httpOnly: true,

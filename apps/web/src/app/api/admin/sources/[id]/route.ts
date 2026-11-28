@@ -1,8 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
 import { isAuthenticatedRequest } from "@/lib/auth";
-import { query } from "@/lib/db";
+import { updateSource, deleteSourceIfUnused, type SourceUpdatePatch } from "@/lib/db";
 
-// PATCH /api/admin/sources/[id] - Update source
+function parseSourceId(raw: string): number | null {
+  if (!/^\d+$/.test(raw)) return null;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+// PATCH /api/admin/sources/[id] - Update source (via single DB owner)
 export async function PATCH(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
@@ -12,64 +18,71 @@ export async function PATCH(
   }
 
   const { id } = await params;
-  const sourceId = parseInt(id, 10);
+  const sourceId = parseSourceId(id);
 
-  if (isNaN(sourceId)) {
+  if (sourceId === null) {
     return NextResponse.json({ error: "Invalid source ID" }, { status: 400 });
   }
 
+  let body: Record<string, unknown>;
   try {
-    const body = await request.json();
-    const updates: string[] = [];
-    const values: unknown[] = [];
-    let paramIndex = 1;
-
-    // Handle is_active toggle
-    if (typeof body.is_active === "boolean") {
-      updates.push(`is_active = $${paramIndex++}`);
-      values.push(body.is_active);
+    const parsed: unknown = await request.json();
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return NextResponse.json({ error: "Invalid JSON request body" }, { status: 400 });
     }
+    body = parsed as Record<string, unknown>;
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON request body" }, { status: 400 });
+  }
 
-    // Handle fetch_frequency_hours
-    if (typeof body.fetch_frequency_hours === "number") {
-      updates.push(`fetch_frequency_hours = $${paramIndex++}`);
-      values.push(body.fetch_frequency_hours);
+  const patch: SourceUpdatePatch = {};
+
+  if (typeof body.is_active === "boolean") {
+    patch.is_active = body.is_active;
+  }
+
+  if (body.fetch_frequency_hours !== undefined) {
+    const freq = body.fetch_frequency_hours;
+    if (
+      typeof freq !== "number" ||
+      !Number.isFinite(freq) ||
+      !Number.isInteger(freq) ||
+      freq < 1 ||
+      freq > 720
+    ) {
+      return NextResponse.json(
+        { error: "fetch_frequency_hours must be an integer between 1 and 720" },
+        { status: 400 }
+      );
     }
+    patch.fetch_frequency_hours = freq;
+  }
 
-    // Handle author_name
-    if (typeof body.author_name === "string") {
-      updates.push(`author_name = $${paramIndex++}`);
-      values.push(body.author_name || null);
-    }
+  if (typeof body.author_name === "string") {
+    patch.author_name = body.author_name;
+  }
 
-    // Handle category
-    if (typeof body.category === "string") {
-      updates.push(`category = $${paramIndex++}`);
-      values.push(body.category || null);
-    }
+  if (typeof body.category === "string") {
+    patch.category = body.category;
+  }
 
-    if (updates.length === 0) {
-      return NextResponse.json({ error: "No valid fields to update" }, { status: 400 });
-    }
+  if (Object.keys(patch).length === 0) {
+    return NextResponse.json({ error: "No valid fields to update" }, { status: 400 });
+  }
 
-    values.push(sourceId);
-    const rows = await query<Record<string, unknown>>(
-      `UPDATE sources SET ${updates.join(", ")} WHERE id = $${paramIndex} RETURNING *`,
-      values
-    );
-
-    if (rows.length === 0) {
+  try {
+    const updated = await updateSource(sourceId, patch);
+    if (!updated) {
       return NextResponse.json({ error: "Source not found" }, { status: 404 });
     }
-
-    return NextResponse.json({ success: true, source: rows[0] });
+    return NextResponse.json({ success: true, source: updated });
   } catch (error) {
     console.error("Error updating source:", error);
     return NextResponse.json({ error: "Failed to update source" }, { status: 500 });
   }
 }
 
-// DELETE /api/admin/sources/[id] - Delete source
+// DELETE /api/admin/sources/[id] - Atomically delete source iff it has no content
 export async function DELETE(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
@@ -79,35 +92,23 @@ export async function DELETE(
   }
 
   const { id } = await params;
-  const sourceId = parseInt(id, 10);
+  const sourceId = parseSourceId(id);
 
-  if (isNaN(sourceId)) {
+  if (sourceId === null) {
     return NextResponse.json({ error: "Invalid source ID" }, { status: 400 });
   }
 
   try {
-    // Check if source has content
-    const contentCheck = await query<{ count: string }>(
-      "SELECT COUNT(*) as count FROM content WHERE source_id = $1",
-      [sourceId]
-    );
-
-    if (parseInt(contentCheck[0].count, 10) > 0) {
+    const outcome = await deleteSourceIfUnused(sourceId);
+    if (outcome === "not_found") {
+      return NextResponse.json({ error: "Source not found" }, { status: 404 });
+    }
+    if (outcome === "has_content") {
       return NextResponse.json(
         { error: "Cannot delete source with associated content. Deactivate it instead." },
         { status: 400 }
       );
     }
-
-    const rows = await query<{ id: number }>(
-      "DELETE FROM sources WHERE id = $1 RETURNING id",
-      [sourceId]
-    );
-
-    if (rows.length === 0) {
-      return NextResponse.json({ error: "Source not found" }, { status: 404 });
-    }
-
     return NextResponse.json({ success: true });
   } catch (error) {
     console.error("Error deleting source:", error);

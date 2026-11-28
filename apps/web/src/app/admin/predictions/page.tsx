@@ -3,6 +3,11 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Badge } from "@/components/ui/badge";
 import { getPredictions } from "@/lib/db";
 import {
+  buildResearcherLeaderboard,
+  calculatePredictionStats,
+  classifyPredictionOutcome,
+} from "@hypedelta/core";
+import {
   ArrowLeft,
   Target,
   CheckCircle,
@@ -10,68 +15,44 @@ import {
   Clock,
   HelpCircle,
   TrendingUp,
-  TrendingDown,
   Minus,
 } from "lucide-react";
 
 export const dynamic = "force-dynamic";
 
-interface PredictionStats {
-  total: number;
-  verified: number;
-  correct: number;
-  incorrect: number;
-  pending: number;
-}
-
-function calculateStats(predictions: Awaited<ReturnType<typeof getPredictions>>): PredictionStats {
-  const total = predictions.length;
-  const verified = predictions.filter((p) => p.status === "verified").length;
-  const correct = predictions.filter(
-    (p) => p.status === "verified" && p.accuracy_score && p.accuracy_score >= 0.7
-  ).length;
-  const incorrect = predictions.filter(
-    (p) => p.status === "verified" && p.accuracy_score && p.accuracy_score < 0.3
-  ).length;
-  const pending = predictions.filter((p) => !p.status || p.status === "pending").length;
-
-  return { total, verified, correct, incorrect, pending };
-}
-
 function getStatusIcon(status: string | null, accuracy: number | null) {
-  if (!status || status === "pending") {
-    return <Clock className="h-4 w-4 text-yellow-500" />;
-  }
-  if (status === "verified") {
-    if (accuracy && accuracy >= 0.7) {
+  switch (classifyPredictionOutcome(status, accuracy)) {
+    case "pending":
+      return <Clock className="h-4 w-4 text-yellow-500" />;
+    case "correct":
       return <CheckCircle className="h-4 w-4 text-green-500" />;
-    } else if (accuracy && accuracy < 0.3) {
+    case "incorrect":
       return <XCircle className="h-4 w-4 text-red-500" />;
-    }
-    return <Minus className="h-4 w-4 text-muted-foreground" />;
+    case "partial":
+      return <Minus className="h-4 w-4 text-muted-foreground" />;
+    case "inconclusive":
+      return <HelpCircle className="h-4 w-4 text-muted-foreground" />;
   }
-  return <HelpCircle className="h-4 w-4 text-muted-foreground" />;
 }
 
 function getStatusBadge(status: string | null, accuracy: number | null) {
-  if (!status || status === "pending") {
-    return <Badge variant="outline" className="text-yellow-600">Pending</Badge>;
-  }
-  if (status === "verified") {
-    if (accuracy && accuracy >= 0.7) {
+  switch (classifyPredictionOutcome(status, accuracy)) {
+    case "pending":
+      return <Badge variant="outline" className="text-yellow-600">Pending</Badge>;
+    case "correct":
       return <Badge variant="default" className="bg-green-500">Correct</Badge>;
-    } else if (accuracy && accuracy < 0.3) {
+    case "incorrect":
       return <Badge variant="destructive">Incorrect</Badge>;
-    }
-    return <Badge variant="secondary">Partial</Badge>;
+    case "partial":
+      return <Badge variant="secondary">Partial</Badge>;
+    case "inconclusive":
+      return <Badge variant="outline">{status || "Inconclusive"}</Badge>;
   }
-  return <Badge variant="outline">{status}</Badge>;
 }
 
 function formatTimeframe(timeframe: string | null): string {
   if (!timeframe) return "Unknown";
 
-  // Try to parse common formats
   const lowerTimeframe = timeframe.toLowerCase();
   if (lowerTimeframe.includes("2024")) return "2024";
   if (lowerTimeframe.includes("2025")) return "2025";
@@ -84,15 +65,19 @@ function formatTimeframe(timeframe: string | null): string {
 
 export default async function PredictionsPage() {
   const predictions = await getPredictions({ limit: 100 });
-  const stats = calculateStats(predictions);
+  const stats = calculatePredictionStats(predictions);
+  const leaderboard = buildResearcherLeaderboard(predictions, 2);
 
-  // Group by status
-  const pendingPredictions = predictions.filter((p) => !p.status || p.status === "pending");
-  const verifiedPredictions = predictions.filter((p) => p.status === "verified");
+  // Partition cleanly across ALL canonical PredictionStatus values (including falsified/too-early)
+  const pendingPredictions = predictions.filter(
+    (p) => classifyPredictionOutcome(p.status, p.accuracy_score) === "pending"
+  );
+  const resolvedPredictions = predictions.filter(
+    (p) => classifyPredictionOutcome(p.status, p.accuracy_score) !== "pending"
+  );
 
   return (
     <div className="w-full px-4 md:px-8 lg:px-12 py-8">
-      {/* Back link */}
       <Link
         href="/admin"
         className="inline-flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground mb-6"
@@ -152,7 +137,7 @@ export default async function PredictionsPage() {
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-bold">{stats.incorrect}</div>
-            <p className="text-xs text-muted-foreground">verified wrong</p>
+            <p className="text-xs text-muted-foreground">verified wrong / falsified</p>
           </CardContent>
         </Card>
         <Card>
@@ -161,11 +146,11 @@ export default async function PredictionsPage() {
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-bold">
-              {stats.verified > 0
-                ? `${Math.round((stats.correct / stats.verified) * 100)}%`
+              {stats.accuracyRate !== null
+                ? `${Math.round(stats.accuracyRate * 100)}%`
                 : "N/A"}
             </div>
-            <p className="text-xs text-muted-foreground">of verified predictions</p>
+            <p className="text-xs text-muted-foreground">of scored predictions</p>
           </CardContent>
         </Card>
       </div>
@@ -212,7 +197,7 @@ export default async function PredictionsPage() {
                       <span>
                         Made: {new Date(prediction.made_at).toLocaleDateString()}
                       </span>
-                      {prediction.confidence && (
+                      {prediction.confidence !== null && (
                         <span>Confidence: {Math.round(prediction.confidence * 100)}%</span>
                       )}
                     </div>
@@ -223,64 +208,71 @@ export default async function PredictionsPage() {
           </CardContent>
         </Card>
 
-        {/* Verified Predictions */}
+        {/* Resolved Predictions */}
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
               <Target className="h-5 w-5 text-green-500" />
-              Verified Predictions
+              Evaluated Predictions
             </CardTitle>
             <CardDescription>
-              Predictions that have been checked
+              Predictions that have been verified, falsified, or assessed
             </CardDescription>
           </CardHeader>
           <CardContent>
             <div className="space-y-3 max-h-[500px] overflow-y-auto">
-              {verifiedPredictions.length === 0 ? (
+              {resolvedPredictions.length === 0 ? (
                 <p className="text-sm text-muted-foreground text-center py-8">
-                  No verified predictions yet
+                  No evaluated predictions yet
                 </p>
               ) : (
-                verifiedPredictions.map((prediction) => (
-                  <div
-                    key={prediction.id}
-                    className={`p-4 rounded-lg border ${
-                      prediction.accuracy_score && prediction.accuracy_score >= 0.7
-                        ? "border-green-200 bg-green-50 dark:border-green-900 dark:bg-green-950/30"
-                        : prediction.accuracy_score && prediction.accuracy_score < 0.3
-                        ? "border-red-200 bg-red-50 dark:border-red-900 dark:bg-red-950/30"
-                        : "bg-background"
-                    }`}
-                  >
-                    <div className="flex items-start justify-between mb-2">
-                      <div className="flex items-center gap-2">
-                        {getStatusIcon(prediction.status, prediction.accuracy_score)}
-                        {prediction.author && (
-                          <Badge variant="outline">@{prediction.author}</Badge>
+                resolvedPredictions.map((prediction) => {
+                  const bucket = classifyPredictionOutcome(
+                    prediction.status,
+                    prediction.accuracy_score
+                  );
+                  return (
+                    <div
+                      key={prediction.id}
+                      className={`p-4 rounded-lg border ${
+                        bucket === "correct"
+                          ? "border-green-200 bg-green-50 dark:border-green-900 dark:bg-green-950/30"
+                          : bucket === "incorrect"
+                          ? "border-red-200 bg-red-50 dark:border-red-900 dark:bg-red-950/30"
+                          : "bg-background"
+                      }`}
+                    >
+                      <div className="flex items-start justify-between mb-2">
+                        <div className="flex items-center gap-2">
+                          {getStatusIcon(prediction.status, prediction.accuracy_score)}
+                          {prediction.author && (
+                            <Badge variant="outline">@{prediction.author}</Badge>
+                          )}
+                        </div>
+                        {getStatusBadge(prediction.status, prediction.accuracy_score)}
+                      </div>
+                      <p className="text-sm mb-2">{prediction.prediction_text}</p>
+                      {prediction.evidence && (
+                        <p className="text-xs text-muted-foreground italic mb-2">
+                          Evidence: {prediction.evidence}
+                        </p>
+                      )}
+                      <div className="flex items-center justify-between text-xs text-muted-foreground">
+                        <span>
+                          Verified:{" "}
+                          {prediction.verified_at
+                            ? new Date(prediction.verified_at).toLocaleDateString()
+                            : "Unknown"}
+                        </span>
+                        {prediction.accuracy_score !== null && (
+                          <span>
+                            Score: {Math.round(prediction.accuracy_score * 100)}%
+                          </span>
                         )}
                       </div>
-                      {getStatusBadge(prediction.status, prediction.accuracy_score)}
                     </div>
-                    <p className="text-sm mb-2">{prediction.prediction_text}</p>
-                    {prediction.evidence && (
-                      <p className="text-xs text-muted-foreground italic mb-2">
-                        Evidence: {prediction.evidence}
-                      </p>
-                    )}
-                    <div className="flex items-center justify-between text-xs text-muted-foreground">
-                      <span>
-                        Verified: {prediction.verified_at
-                          ? new Date(prediction.verified_at).toLocaleDateString()
-                          : "Unknown"}
-                      </span>
-                      {prediction.accuracy_score !== null && (
-                        <span>
-                          Score: {Math.round(prediction.accuracy_score * 100)}%
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </CardContent>
@@ -295,69 +287,47 @@ export default async function PredictionsPage() {
             Researcher Accuracy
           </CardTitle>
           <CardDescription>
-            Prediction accuracy by researcher (verified predictions only)
+            Prediction accuracy by researcher (evaluated predictions only)
           </CardDescription>
         </CardHeader>
         <CardContent>
-          {(() => {
-            // Calculate per-author stats
-            const authorStats = new Map<string, { correct: number; total: number }>();
-
-            for (const p of verifiedPredictions) {
-              if (!p.author) continue;
-              const stats = authorStats.get(p.author) || { correct: 0, total: 0 };
-              stats.total++;
-              if (p.accuracy_score && p.accuracy_score >= 0.7) {
-                stats.correct++;
-              }
-              authorStats.set(p.author, stats);
-            }
-
-            const leaderboard = Array.from(authorStats.entries())
-              .map(([author, stats]) => ({
-                author,
-                ...stats,
-                accuracy: stats.total > 0 ? stats.correct / stats.total : 0,
-              }))
-              .filter((a) => a.total >= 2) // Minimum 2 verified predictions
-              .sort((a, b) => b.accuracy - a.accuracy);
-
-            if (leaderboard.length === 0) {
-              return (
-                <p className="text-sm text-muted-foreground text-center py-8">
-                  Not enough verified predictions to show leaderboard
-                </p>
-              );
-            }
-
-            return (
-              <div className="space-y-2">
-                {leaderboard.map((entry, index) => (
-                  <div
-                    key={entry.author}
-                    className="flex items-center justify-between p-3 rounded-lg border"
-                  >
-                    <div className="flex items-center gap-3">
-                      <span className="text-lg font-bold text-muted-foreground w-6">
-                        {index + 1}
-                      </span>
-                      <span className="font-medium">@{entry.author}</span>
-                    </div>
-                    <div className="flex items-center gap-4">
-                      <span className="text-sm text-muted-foreground">
-                        {entry.correct}/{entry.total} correct
-                      </span>
-                      <Badge
-                        variant={entry.accuracy >= 0.7 ? "default" : entry.accuracy >= 0.5 ? "secondary" : "destructive"}
-                      >
-                        {Math.round(entry.accuracy * 100)}%
-                      </Badge>
-                    </div>
+          {leaderboard.length === 0 ? (
+            <p className="text-sm text-muted-foreground text-center py-8">
+              Not enough evaluated predictions to show leaderboard
+            </p>
+          ) : (
+            <div className="space-y-2">
+              {leaderboard.map((entry, index) => (
+                <div
+                  key={entry.author}
+                  className="flex items-center justify-between p-3 rounded-lg border"
+                >
+                  <div className="flex items-center gap-3">
+                    <span className="text-lg font-bold text-muted-foreground w-6">
+                      {index + 1}
+                    </span>
+                    <span className="font-medium">@{entry.author}</span>
                   </div>
-                ))}
-              </div>
-            );
-          })()}
+                  <div className="flex items-center gap-4">
+                    <span className="text-sm text-muted-foreground">
+                      {entry.correct}/{entry.total} correct
+                    </span>
+                    <Badge
+                      variant={
+                        entry.accuracy >= 0.7
+                          ? "default"
+                          : entry.accuracy >= 0.5
+                          ? "secondary"
+                          : "destructive"
+                      }
+                    >
+                      {Math.round(entry.accuracy * 100)}%
+                    </Badge>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </CardContent>
       </Card>
 
@@ -377,8 +347,8 @@ export default async function PredictionsPage() {
           <ul className="list-disc list-inside space-y-1 ml-2">
             <li>Predictions with timeframes are tracked for verification</li>
             <li>Accuracy scores range from 0% (completely wrong) to 100% (exactly right)</li>
-            <li>Predictions scoring 70%+ are marked as "Correct"</li>
-            <li>Predictions scoring below 30% are marked as "Incorrect"</li>
+            <li>Predictions scoring 70%+ are marked as &ldquo;Correct&rdquo;</li>
+            <li>Predictions falsified or scoring below 30% are marked as &ldquo;Incorrect&rdquo;</li>
           </ul>
           <p className="mt-4">
             To verify predictions, use the prediction-tracking skill via the CLI.

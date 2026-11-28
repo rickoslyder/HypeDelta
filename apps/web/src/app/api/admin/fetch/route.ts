@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
-import { runFetch, isOperationRunning } from "@/lib/cli-runner";
+import { runFetch, isOperationRunning, isOperationBlocked } from "@/lib/cli-runner";
 import { isAuthenticatedRequest } from "@/lib/auth";
+import { parseOptionalJsonBody } from "@/lib/http";
+import { clampInt } from "@hypedelta/core";
 
 export async function POST(request: NextRequest) {
   try {
@@ -8,21 +10,19 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    // Check if fetch is already running
-    if (isOperationRunning("fetch")) {
-      return NextResponse.json(
-        { error: "Fetch operation is already running" },
-        { status: 409 }
-      );
+    const parsed = await parseOptionalJsonBody(request);
+    if (!parsed.ok) {
+      return NextResponse.json({ error: "Invalid JSON request body" }, { status: 400 });
     }
 
-    const { days = 1 } = await request.json();
+    const safeDays = clampInt(parsed.body.days, 1, 1, 30);
 
-    // Validate input
-    const safeDays = Math.max(1, Math.min(30, Math.floor(Number(days) || 1)));
-
-    // Run the fetch command
+    // Atomic acquisition happens inside runFetch via OperationCoordinator
     const result = await runFetch(safeDays);
+
+    if (result.conflict) {
+      return NextResponse.json({ error: result.error }, { status: 409 });
+    }
 
     if (result.success) {
       return NextResponse.json({
@@ -30,16 +30,16 @@ export async function POST(request: NextRequest) {
         message: `Fetch operation completed successfully for ${safeDays} day(s)`,
         output: result.output,
       });
-    } else {
-      return NextResponse.json(
-        {
-          success: false,
-          error: result.error || "Fetch operation failed",
-          output: result.output,
-        },
-        { status: 500 }
-      );
     }
+
+    return NextResponse.json(
+      {
+        success: false,
+        error: result.error || "Fetch operation failed",
+        output: result.output,
+      },
+      { status: 500 }
+    );
   } catch (error) {
     console.error("Failed to trigger fetch:", error);
     return NextResponse.json(
@@ -49,11 +49,13 @@ export async function POST(request: NextRequest) {
   }
 }
 
-export async function GET() {
-  // Return status of fetch operation
-  const running = isOperationRunning("fetch");
+export async function GET(request: NextRequest) {
+  if (!(await isAuthenticatedRequest(request))) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
   return NextResponse.json({
-    running,
+    running: isOperationRunning("fetch"),
+    blocked: isOperationBlocked("fetch"),
     operationId: "fetch",
   });
 }

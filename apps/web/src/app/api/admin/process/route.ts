@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
-import { runProcess, isOperationRunning } from "@/lib/cli-runner";
+import { runProcess, isOperationRunning, isOperationBlocked } from "@/lib/cli-runner";
 import { isAuthenticatedRequest } from "@/lib/auth";
+import { parseOptionalJsonBody } from "@/lib/http";
+import { clampInt } from "@hypedelta/core";
 
 export async function POST(request: NextRequest) {
   try {
@@ -8,21 +10,18 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    // Check if process is already running
-    if (isOperationRunning("process")) {
-      return NextResponse.json(
-        { error: "Process operation is already running" },
-        { status: 409 }
-      );
+    const parsed = await parseOptionalJsonBody(request);
+    if (!parsed.ok) {
+      return NextResponse.json({ error: "Invalid JSON request body" }, { status: 400 });
     }
 
-    const { limit = 50 } = await request.json();
+    const safeLimit = clampInt(parsed.body.limit, 50, 1, 500);
 
-    // Validate input
-    const safeLimit = Math.max(1, Math.min(500, Math.floor(Number(limit) || 50)));
-
-    // Run the process command
     const result = await runProcess(safeLimit);
+
+    if (result.conflict) {
+      return NextResponse.json({ error: result.error }, { status: 409 });
+    }
 
     if (result.success) {
       return NextResponse.json({
@@ -30,16 +29,16 @@ export async function POST(request: NextRequest) {
         message: `Process operation completed successfully (limit: ${safeLimit})`,
         output: result.output,
       });
-    } else {
-      return NextResponse.json(
-        {
-          success: false,
-          error: result.error || "Process operation failed",
-          output: result.output,
-        },
-        { status: 500 }
-      );
     }
+
+    return NextResponse.json(
+      {
+        success: false,
+        error: result.error || "Process operation failed",
+        output: result.output,
+      },
+      { status: 500 }
+    );
   } catch (error) {
     console.error("Failed to trigger process:", error);
     return NextResponse.json(
@@ -49,11 +48,13 @@ export async function POST(request: NextRequest) {
   }
 }
 
-export async function GET() {
-  // Return status of process operation
-  const running = isOperationRunning("process");
+export async function GET(request: NextRequest) {
+  if (!(await isAuthenticatedRequest(request))) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
   return NextResponse.json({
-    running,
+    running: isOperationRunning("process"),
+    blocked: isOperationBlocked("process"),
     operationId: "process",
   });
 }

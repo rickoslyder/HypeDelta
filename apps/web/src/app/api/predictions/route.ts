@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getPredictions } from "@/lib/db";
+import { clampInt } from "@hypedelta/core";
 
 export async function GET(request: NextRequest) {
   try {
@@ -8,7 +9,7 @@ export async function GET(request: NextRequest) {
     const options = {
       status: searchParams.get("status") || undefined,
       author: searchParams.get("author") || undefined,
-      limit: parseInt(searchParams.get("limit") || "50"),
+      limit: clampInt(searchParams.get("limit"), 50, 1, 200),
     };
 
     const predictions = await getPredictions(options);

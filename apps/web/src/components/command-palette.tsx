@@ -35,10 +35,10 @@ export function CommandPalette({ topics = [] }: CommandPaletteProps) {
     return () => document.removeEventListener("keydown", down);
   }, []);
 
-  const runCommand = React.useCallback((command: () => void) => {
+  const runCommand = (command: () => void) => {
     setOpen(false);
     command();
-  }, []);
+  };
 
   return (
     <>

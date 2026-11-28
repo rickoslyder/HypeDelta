@@ -7,11 +7,14 @@ const nextConfig: NextConfig = {
   // Allow pg and other Node.js modules in server components
   serverExternalPackages: ["pg"],
 
-  // Turbopack configuration (Next.js 16+)
+  // Turbopack configuration (Next.js 16+):
+  // Relative resolveAlias paths with monorepo root so Turbopack bundles @hypedelta/* cleanly.
   turbopack: {
+    root: path.resolve(__dirname, "../.."),
     resolveAlias: {
-      "@hypedelta/types": path.resolve(__dirname, "../../src/types.ts"),
-      "@hypedelta/storage": path.resolve(__dirname, "../../src/storage.ts"),
+      "@hypedelta/core": "../../src/core/index.ts",
+      "@hypedelta/types": "../../src/types.ts",
+      "@hypedelta/storage": "../../src/storage.ts",
     },
   },
 
@@ -19,6 +22,7 @@ const nextConfig: NextConfig = {
   webpack: (config) => {
     config.resolve.alias = {
       ...config.resolve.alias,
+      "@hypedelta/core": path.resolve(__dirname, "../../src/core/index.ts"),
       "@hypedelta/types": path.resolve(__dirname, "../../src/types.ts"),
       "@hypedelta/storage": path.resolve(__dirname, "../../src/storage.ts"),
     };

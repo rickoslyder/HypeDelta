@@ -1,50 +1,85 @@
 "use client";
 
-import { Suspense, useState } from "react";
+import { Suspense, useEffect, useReducer, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Lock, Loader2, AlertCircle } from "lucide-react";
+import {
+  createInitialLoginState,
+  isAbortError,
+  loginReducer,
+  mapLoginHttpError,
+  safeParseApiResponse,
+  sanitizeRedirectPath,
+} from "@/lib/ui-reducers";
 
 function LoginForm() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const [password, setPassword] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState(
+  const initialError =
     searchParams.get("error") === "not-configured"
       ? "Admin access is not configured. Set ADMIN_PASSWORD to enable login."
-      : ""
-  );
+      : null;
+  const [state, dispatch] = useReducer(loginReducer, initialError, createInitialLoginState);
+  const controllerRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+  const nextRequestIdRef = useRef(1);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      controllerRef.current?.abort();
+    };
+  }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setLoading(true);
-    setError("");
+    if (state.status === "submitting" || state.status === "redirecting") return;
+
+    const requestId = nextRequestIdRef.current++;
+    dispatch({ type: "SUBMIT_START", requestId });
+
+    controllerRef.current?.abort();
+    const controller = new AbortController();
+    controllerRef.current = controller;
 
     try {
       const response = await fetch("/api/auth/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ password }),
+        signal: controller.signal,
       });
 
-      if (response.ok) {
-        const redirect = searchParams.get("redirect") || "/admin";
+      const parsed = await safeParseApiResponse(response);
+      if (!mountedRef.current) return;
+
+      if (parsed.ok) {
+        dispatch({ type: "SUBMIT_SUCCESS", requestId });
+        const redirect = sanitizeRedirectPath(searchParams.get("redirect"), "/admin");
         router.push(redirect);
-      } else if (response.status === 503) {
-        setError("Admin access is not configured. Set ADMIN_PASSWORD to enable login.");
-      } else if (response.status === 429) {
-        setError("Too many failed attempts. Please wait before trying again.");
       } else {
-        setError("Invalid password");
+        dispatch({
+          type: "SUBMIT_ERROR",
+          requestId,
+          error: mapLoginHttpError(parsed.status, parsed.error),
+        });
       }
-    } catch {
-      setError("An error occurred");
-    } finally {
-      setLoading(false);
+    } catch (error) {
+      if (!mountedRef.current) return;
+      if (isAbortError(error)) {
+        dispatch({ type: "SUBMIT_ABORT", requestId });
+      } else {
+        dispatch({ type: "SUBMIT_ERROR", requestId, error: "An error occurred" });
+      }
     }
   };
+
+  const isBusy = state.status === "submitting" || state.status === "redirecting";
+  const errorMessage = state.status === "error" ? state.error : null;
 
   return (
     <form onSubmit={handleSubmit} className="space-y-4">
@@ -56,22 +91,25 @@ function LoginForm() {
           id="password"
           type="password"
           value={password}
-          onChange={(e) => setPassword(e.target.value)}
+          onChange={(e) => {
+            setPassword(e.target.value);
+            if (state.status === "error") dispatch({ type: "CLEAR_ERROR" });
+          }}
           className="mt-1 w-full px-3 py-2 border rounded-md bg-background focus:outline-none focus:ring-2 focus:ring-primary"
           placeholder="Enter admin password"
           required
         />
       </div>
 
-      {error && (
-        <div className="flex items-center gap-2 text-sm text-red-600">
+      {errorMessage && (
+        <div className="flex items-center gap-2 text-sm text-red-600" role="alert">
           <AlertCircle className="h-4 w-4" />
-          {error}
+          {errorMessage}
         </div>
       )}
 
-      <Button type="submit" className="w-full" disabled={loading}>
-        {loading ? (
+      <Button type="submit" className="w-full" disabled={isBusy}>
+        {isBusy ? (
           <Loader2 className="h-4 w-4 animate-spin" />
         ) : (
           "Login"

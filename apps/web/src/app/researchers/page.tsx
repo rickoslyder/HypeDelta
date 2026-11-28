@@ -2,34 +2,21 @@ import Link from "next/link";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { getResearchers } from "@/lib/db";
+import {
+  classifyAuthorBucket,
+  classifySentiment,
+  safeBullishness,
+} from "@hypedelta/core";
 import { Users, MessageSquare, TrendingUp, Building2 } from "lucide-react";
 
 export const dynamic = "force-dynamic";
 
-// Lab categories from major AI organizations
-const LAB_CATEGORIES = [
-  "openai", "anthropic", "deepmind", "google", "meta", "nvidia",
-  "huggingface", "ai2", "xai", "mistral", "lab-researcher"
-];
-
-// Critic/skeptic categories
-const CRITIC_CATEGORIES = ["critic", "critics", "academic"];
-
 export default async function ResearchersPage() {
   const researchers = await getResearchers(30);
 
-  // Group by category type
-  const labResearchers = researchers.filter((r) =>
-    LAB_CATEGORIES.includes(r.category?.toLowerCase() || "")
-  );
-  const critics = researchers.filter((r) =>
-    CRITIC_CATEGORIES.includes(r.category?.toLowerCase() || "")
-  );
-  const independents = researchers.filter(
-    (r) =>
-      !LAB_CATEGORIES.includes(r.category?.toLowerCase() || "") &&
-      !CRITIC_CATEGORIES.includes(r.category?.toLowerCase() || "")
-  );
+  const labResearchers = researchers.filter((r) => classifyAuthorBucket(r.category) === "lab");
+  const critics = researchers.filter((r) => classifyAuthorBucket(r.category) === "critic");
+  const independents = researchers.filter((r) => classifyAuthorBucket(r.category) === "independent");
 
   return (
     <div className="w-full px-4 md:px-8 lg:px-12 py-8">
@@ -82,7 +69,6 @@ export default async function ResearchersPage() {
         </Card>
       </div>
 
-      {/* Lab Researchers Section */}
       {labResearchers.length > 0 && (
         <div className="mb-8">
           <h2 className="text-xl font-semibold mb-4 flex items-center gap-2">
@@ -97,7 +83,6 @@ export default async function ResearchersPage() {
         </div>
       )}
 
-      {/* Critics Section */}
       {critics.length > 0 && (
         <div className="mb-8">
           <h2 className="text-xl font-semibold mb-4 flex items-center gap-2">
@@ -112,7 +97,6 @@ export default async function ResearchersPage() {
         </div>
       )}
 
-      {/* Independent Researchers Section */}
       {independents.length > 0 && (
         <div className="mb-8">
           <h2 className="text-xl font-semibold mb-4 flex items-center gap-2">
@@ -153,21 +137,20 @@ interface ResearcherCardProps {
 }
 
 function ResearcherCard({ researcher }: ResearcherCardProps) {
-  const bullishness = Number(researcher.avg_bullishness) || 0.5;
+  const bullishness = safeBullishness(researcher.avg_bullishness);
+  const sentiment = classifySentiment(bullishness);
   const claimCount = Number(researcher.claim_count);
   const predictionCount = Number(researcher.prediction_count);
-  const categoryLower = researcher.category?.toLowerCase() || "";
-  const isLab = LAB_CATEGORIES.includes(categoryLower);
-  const isCritic = CRITIC_CATEGORIES.includes(categoryLower);
+  const bucket = classifyAuthorBucket(researcher.category);
 
   return (
-    <Link href={`/researchers/${researcher.handle}`}>
+    <Link href={`/researchers/${encodeURIComponent(researcher.handle)}`}>
       <Card className="hover:bg-accent transition-colors cursor-pointer h-full">
         <CardHeader>
           <CardTitle className="flex items-center justify-between">
             <span className="text-lg">@{researcher.handle}</span>
             <Badge
-              variant={isLab ? "default" : isCritic ? "secondary" : "outline"}
+              variant={bucket === "lab" ? "default" : bucket === "critic" ? "secondary" : "outline"}
               className="capitalize"
             >
               {researcher.category?.replace("_", " ") || "Unknown"}
@@ -196,21 +179,25 @@ function ResearcherCard({ researcher }: ResearcherCardProps) {
             <div className="space-y-1">
               <div className="flex justify-between text-xs text-muted-foreground">
                 <span>Avg. Sentiment</span>
-                <span className={
-                  bullishness > 0.6 ? "text-green-600 dark:text-green-400"
-                  : bullishness < 0.4 ? "text-red-600 dark:text-red-400"
-                  : "text-amber-600 dark:text-amber-400"
-                }>
-                  {bullishness > 0.6 ? "Bullish" : bullishness < 0.4 ? "Bearish" : "Neutral"}
-                  {" "}({Math.round(bullishness * 100)}%)
+                <span
+                  className={
+                    sentiment === "bullish"
+                      ? "text-green-600 dark:text-green-400"
+                      : sentiment === "bearish"
+                      ? "text-red-600 dark:text-red-400"
+                      : "text-amber-600 dark:text-amber-400"
+                  }
+                >
+                  {sentiment === "bullish" ? "Bullish" : sentiment === "bearish" ? "Bearish" : "Neutral"}{" "}
+                  ({Math.round(bullishness * 100)}%)
                 </span>
               </div>
               <div className="h-2 bg-muted rounded-full overflow-hidden">
                 <div
                   className={`h-full rounded-full transition-all ${
-                    bullishness > 0.6
+                    sentiment === "bullish"
                       ? "bg-green-500"
-                      : bullishness < 0.4
+                      : sentiment === "bearish"
                       ? "bg-red-500"
                       : "bg-amber-500"
                   }`}

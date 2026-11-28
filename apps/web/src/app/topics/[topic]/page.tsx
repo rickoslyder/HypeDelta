@@ -4,24 +4,15 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Badge } from "@/components/ui/badge";
 import { Breadcrumb } from "@/components/ui/breadcrumb";
 import { getClaims, getTopicStats } from "@/lib/db";
+import {
+  classifyAuthorBucket,
+  classifySentiment,
+  safeBullishness,
+  safeDecodePathSegment,
+} from "@hypedelta/core";
 import { Calendar, User, ExternalLink, FlaskConical, Users, ArrowRight } from "lucide-react";
 
 export const dynamic = "force-dynamic";
-
-// Format relative time
-function formatRelativeTime(date: Date): string {
-  const now = new Date();
-  const diffMs = now.getTime() - date.getTime();
-  const diffDays = Math.floor(diffMs / (1000 * 60 * 60 * 24));
-
-  if (diffDays > 30) {
-    return date.toLocaleDateString();
-  } else if (diffDays > 0) {
-    return `${diffDays}d ago`;
-  } else {
-    return "Today";
-  }
-}
 
 interface TopicPageProps {
   params: Promise<{ topic: string }>;
@@ -29,9 +20,11 @@ interface TopicPageProps {
 
 export default async function TopicPage({ params }: TopicPageProps) {
   const { topic } = await params;
-  const decodedTopic = decodeURIComponent(topic);
+  const decodedTopic = safeDecodePathSegment(topic);
+  if (!decodedTopic) {
+    notFound();
+  }
 
-  // Get topic stats and claims
   const [topicStats, claimsResult] = await Promise.all([
     getTopicStats(30),
     getClaims({ topic: decodedTopic, days: 30, limit: 50 }),
@@ -44,13 +37,13 @@ export default async function TopicPage({ params }: TopicPageProps) {
     notFound();
   }
 
-  const labClaims = claims.filter((c) => c.author_category === "lab-researcher");
-  const criticClaims = claims.filter((c) => c.author_category === "critic");
-  const bullishness = Number(stats?.avg_bullishness) || 0.5;
+  const labClaims = claims.filter((c) => classifyAuthorBucket(c.author_category) === "lab");
+  const criticClaims = claims.filter((c) => classifyAuthorBucket(c.author_category) === "critic");
+  const bullishness = safeBullishness(stats?.avg_bullishness);
+  const sentiment = classifySentiment(bullishness);
 
   return (
     <div className="w-full px-4 md:px-8 lg:px-12 py-8">
-      {/* Breadcrumb */}
       <Breadcrumb
         items={[
           { label: "Topics", href: "/topics" },
@@ -58,12 +51,17 @@ export default async function TopicPage({ params }: TopicPageProps) {
         ]}
       />
 
-      {/* Header */}
       <div className="mb-8">
         <div className="flex items-center gap-4 mb-4">
           <h1 className="text-3xl font-bold capitalize">{decodedTopic}</h1>
           <Badge
-            variant={bullishness > 0.6 ? "success" : bullishness < 0.4 ? "destructive" : "secondary"}
+            variant={
+              sentiment === "bullish"
+                ? "success"
+                : sentiment === "bearish"
+                ? "destructive"
+                : "secondary"
+            }
             className="text-sm"
           >
             {Math.round(bullishness * 100)}% bullish
@@ -92,7 +90,7 @@ export default async function TopicPage({ params }: TopicPageProps) {
             </CardTitle>
           </CardHeader>
           <CardContent>
-            <div className="text-2xl font-bold">{stats?.lab_count || labClaims.length}</div>
+            <div className="text-2xl font-bold">{stats?.lab_count ?? labClaims.length}</div>
           </CardContent>
         </Card>
         <Card>
@@ -103,7 +101,7 @@ export default async function TopicPage({ params }: TopicPageProps) {
             </CardTitle>
           </CardHeader>
           <CardContent>
-            <div className="text-2xl font-bold">{stats?.critic_count || criticClaims.length}</div>
+            <div className="text-2xl font-bold">{stats?.critic_count ?? criticClaims.length}</div>
           </CardContent>
         </Card>
         <Card>
@@ -111,10 +109,16 @@ export default async function TopicPage({ params }: TopicPageProps) {
             <CardTitle className="text-sm font-medium">Avg. Sentiment</CardTitle>
           </CardHeader>
           <CardContent>
-            <div className={`text-2xl font-bold ${
-              bullishness > 0.6 ? "text-green-600" : bullishness < 0.4 ? "text-red-600" : "text-amber-600"
-            }`}>
-              {bullishness > 0.6 ? "Bullish" : bullishness < 0.4 ? "Bearish" : "Neutral"}
+            <div
+              className={`text-2xl font-bold ${
+                sentiment === "bullish"
+                  ? "text-green-600"
+                  : sentiment === "bearish"
+                  ? "text-red-600"
+                  : "text-amber-600"
+              }`}
+            >
+              {sentiment === "bullish" ? "Bullish" : sentiment === "bearish" ? "Bearish" : "Neutral"}
             </div>
           </CardContent>
         </Card>
@@ -122,7 +126,6 @@ export default async function TopicPage({ params }: TopicPageProps) {
 
       {/* Claims split by category */}
       <div className="grid gap-6 lg:grid-cols-2">
-        {/* Lab Researcher Claims */}
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
@@ -146,7 +149,6 @@ export default async function TopicPage({ params }: TopicPageProps) {
           </CardContent>
         </Card>
 
-        {/* Critic Claims */}
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
@@ -171,10 +173,9 @@ export default async function TopicPage({ params }: TopicPageProps) {
         </Card>
       </div>
 
-      {/* All claims link */}
       <div className="mt-6 text-center">
         <Link
-          href={`/claims?topic=${decodedTopic}`}
+          href={`/claims?topic=${encodeURIComponent(decodedTopic)}`}
           className="inline-flex items-center gap-2 text-sm text-primary hover:underline"
         >
           View all claims for this topic
@@ -198,24 +199,25 @@ interface ClaimItemProps {
 }
 
 function ClaimItem({ claim }: ClaimItemProps) {
+  const sentiment = claim.bullishness !== null ? classifySentiment(claim.bullishness) : null;
   return (
     <div className="border-l-2 border-muted pl-3 py-1">
       <div className="flex flex-wrap items-center gap-2 mb-1">
         <Badge variant="outline" className="capitalize text-xs">
           {claim.claim_type}
         </Badge>
-        {claim.bullishness !== null && (
+        {sentiment && (
           <Badge
             variant={
-              claim.bullishness > 0.6
+              sentiment === "bullish"
                 ? "success"
-                : claim.bullishness < 0.4
+                : sentiment === "bearish"
                 ? "destructive"
                 : "secondary"
             }
             className="text-xs"
           >
-            {claim.bullishness > 0.6 ? "Bullish" : claim.bullishness < 0.4 ? "Bearish" : "Neutral"}
+            {sentiment === "bullish" ? "Bullish" : sentiment === "bearish" ? "Bearish" : "Neutral"}
           </Badge>
         )}
       </div>
@@ -223,7 +225,7 @@ function ClaimItem({ claim }: ClaimItemProps) {
       <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
         {claim.author_handle && (
           <Link
-            href={`/researchers/${claim.author_handle}`}
+            href={`/researchers/${encodeURIComponent(claim.author_handle)}`}
             className="flex items-center gap-1 hover:underline"
           >
             <User className="h-3 w-3" />

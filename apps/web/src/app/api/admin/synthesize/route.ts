@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
-import { runSynthesize, isOperationRunning } from "@/lib/cli-runner";
+import { runSynthesize, isOperationRunning, isOperationBlocked } from "@/lib/cli-runner";
 import { isAuthenticatedRequest } from "@/lib/auth";
+import { parseOptionalJsonBody } from "@/lib/http";
+import { clampInt } from "@hypedelta/core";
 
 export async function POST(request: NextRequest) {
   try {
@@ -8,21 +10,18 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    // Check if synthesize is already running
-    if (isOperationRunning("synthesize")) {
-      return NextResponse.json(
-        { error: "Synthesize operation is already running" },
-        { status: 409 }
-      );
+    const parsed = await parseOptionalJsonBody(request);
+    if (!parsed.ok) {
+      return NextResponse.json({ error: "Invalid JSON request body" }, { status: 400 });
     }
 
-    const { days = 7 } = await request.json();
+    const safeDays = clampInt(parsed.body.days, 7, 1, 90);
 
-    // Validate input
-    const safeDays = Math.max(1, Math.min(90, Math.floor(Number(days) || 7)));
-
-    // Run the synthesize command
     const result = await runSynthesize(safeDays);
+
+    if (result.conflict) {
+      return NextResponse.json({ error: result.error }, { status: 409 });
+    }
 
     if (result.success) {
       return NextResponse.json({
@@ -30,16 +29,16 @@ export async function POST(request: NextRequest) {
         message: `Synthesize operation completed successfully (${safeDays} days)`,
         output: result.output,
       });
-    } else {
-      return NextResponse.json(
-        {
-          success: false,
-          error: result.error || "Synthesize operation failed",
-          output: result.output,
-        },
-        { status: 500 }
-      );
     }
+
+    return NextResponse.json(
+      {
+        success: false,
+        error: result.error || "Synthesize operation failed",
+        output: result.output,
+      },
+      { status: 500 }
+    );
   } catch (error) {
     console.error("Failed to trigger synthesize:", error);
     return NextResponse.json(
@@ -49,11 +48,13 @@ export async function POST(request: NextRequest) {
   }
 }
 
-export async function GET() {
-  // Return status of synthesize operation
-  const running = isOperationRunning("synthesize");
+export async function GET(request: NextRequest) {
+  if (!(await isAuthenticatedRequest(request))) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
   return NextResponse.json({
-    running,
+    running: isOperationRunning("synthesize"),
+    blocked: isOperationBlocked("synthesize"),
     operationId: "synthesize",
   });
 }

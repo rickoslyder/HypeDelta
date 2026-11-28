@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
-import { runFetch, runProcess, runSynthesize, getRunningOperations } from "@/lib/cli-runner";
+import { runPipeline, getRunningOperations } from "@/lib/cli-runner";
 import { isAuthenticatedRequest } from "@/lib/auth";
+import { parseOptionalJsonBody } from "@/lib/http";
+import { clampInt } from "@hypedelta/core";
 
 export async function POST(request: NextRequest) {
   try {
@@ -8,82 +10,37 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    // Check if any pipeline operation is already running
-    const running = getRunningOperations();
-    if (running.length > 0) {
+    const parsed = await parseOptionalJsonBody(request);
+    if (!parsed.ok) {
+      return NextResponse.json({ error: "Invalid JSON request body" }, { status: 400 });
+    }
+
+    const safeDays = clampInt(parsed.body.days, 7, 1, 30);
+    const safeLimit = clampInt(parsed.body.limit, 100, 1, 500);
+
+    // Acquires exclusive `pipeline` lease atomically and holds across all 3 stages
+    const result = await runPipeline(safeDays, safeLimit);
+
+    if (result.conflict) {
+      return NextResponse.json({ error: result.message }, { status: 409 });
+    }
+
+    if (!result.success) {
       return NextResponse.json(
-        { error: `Operations already running: ${running.join(", ")}` },
-        { status: 409 }
+        {
+          success: false,
+          error: result.message,
+          message: result.message,
+          results: result.results,
+        },
+        { status: 500 }
       );
-    }
-
-    const { days = 7, limit = 100 } = await request.json();
-
-    // Validate inputs
-    const safeDays = Math.max(1, Math.min(30, Math.floor(Number(days) || 7)));
-    const safeLimit = Math.max(1, Math.min(500, Math.floor(Number(limit) || 100)));
-
-    const results: {
-      fetch?: { success: boolean; output?: string; error?: string };
-      process?: { success: boolean; output?: string; error?: string };
-      synthesize?: { success: boolean; output?: string; error?: string };
-    } = {};
-
-    // Step 1: Fetch
-    console.log("[Pipeline] Starting fetch...");
-    const fetchResult = await runFetch(safeDays);
-    results.fetch = {
-      success: fetchResult.success,
-      output: fetchResult.output,
-      error: fetchResult.error,
-    };
-
-    if (!fetchResult.success) {
-      return NextResponse.json({
-        success: false,
-        message: "Pipeline failed at fetch stage",
-        results,
-      }, { status: 500 });
-    }
-
-    // Step 2: Process
-    console.log("[Pipeline] Starting process...");
-    const processResult = await runProcess(safeLimit);
-    results.process = {
-      success: processResult.success,
-      output: processResult.output,
-      error: processResult.error,
-    };
-
-    if (!processResult.success) {
-      return NextResponse.json({
-        success: false,
-        message: "Pipeline failed at process stage",
-        results,
-      }, { status: 500 });
-    }
-
-    // Step 3: Synthesize
-    console.log("[Pipeline] Starting synthesize...");
-    const synthesizeResult = await runSynthesize(safeDays);
-    results.synthesize = {
-      success: synthesizeResult.success,
-      output: synthesizeResult.output,
-      error: synthesizeResult.error,
-    };
-
-    if (!synthesizeResult.success) {
-      return NextResponse.json({
-        success: false,
-        message: "Pipeline failed at synthesize stage",
-        results,
-      }, { status: 500 });
     }
 
     return NextResponse.json({
       success: true,
-      message: `Full pipeline completed successfully (${safeDays} days, limit: ${safeLimit})`,
-      results,
+      message: result.message,
+      results: result.results,
     });
   } catch (error) {
     console.error("Failed to run pipeline:", error);
@@ -94,8 +51,10 @@ export async function POST(request: NextRequest) {
   }
 }
 
-export async function GET() {
-  // Return status of all pipeline operations
+export async function GET(request: NextRequest) {
+  if (!(await isAuthenticatedRequest(request))) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
   const running = getRunningOperations();
   return NextResponse.json({
     running: running.length > 0,
