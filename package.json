@@ -30,7 +30,15 @@
     "status": "tsx src/cli.ts status",
     "test": "vitest",
     "lint": "eslint src/",
-    "typecheck": "tsc --noEmit -p tsconfig.typecheck.json"
+    "lint:web": "pnpm --filter @hypedelta/web lint",
+    "typecheck": "tsc --noEmit -p tsconfig.typecheck.json",
+    "typecheck:web": "pnpm --filter @hypedelta/web exec tsc --noEmit",
+    "export:tables": "tsx scripts/export-state-tables.ts",
+    "check:tables": "tsx scripts/export-state-tables.ts --check",
+    "check:ratchets": "tsx scripts/check-architecture-ratchets.ts",
+    "verify:tla": "bash scripts/verify-tla.sh",
+    "verify:lean": "cd formal/lean && lake build",
+    "verify:all": "pnpm run lint && pnpm run typecheck && pnpm test run && pnpm run build && pnpm run lint:web && pnpm run typecheck:web && pnpm run build:web && pnpm run check:ratchets && pnpm run verify:tla && pnpm run verify:lean"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.1.17",

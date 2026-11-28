@@ -1,0 +1,6 @@
+name = "HypeDelta"
+version = "0.1.0"
+defaultTargets = ["HypeDelta"]
+
+[[lean_lib]]
+name = "HypeDelta"
