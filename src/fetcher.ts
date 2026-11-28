@@ -1,31 +1,29 @@
 /**
  * Content Fetcher
- * 
+ *
  * Fetches content from all source types and normalizes for processing.
  * Integrates with the storage layer.
  */
 
 import Parser from 'rss-parser';
 import { JSDOM } from 'jsdom';
-import { execSync } from 'child_process';
+import { execFileSync } from 'node:child_process';
+import { readFile, rm } from 'node:fs/promises';
+import path from 'node:path';
 import type { RawContent, SourceType, Source, ContentCategory } from './types';
-import { ContentStore, SourceStore } from './storage';
+import { ContentStore, SourceStore, createDatabasePool, type PoolType } from './storage';
 import sourcesData from '../data/sources.json';
 
 // ============================================================================
-// CONFIGURATION
+// CONFIGURATION & VALIDATION
 // ============================================================================
 
-// TwitterAPI.io configuration (https://twitterapi.io)
-// Rate limits by credit tier: https://twitterapi.io/qps-limits
-// ≥50,000 credits = 20 QPS (50ms between requests)
-const TWITTER_API_CONFIG = {
-  baseUrl: 'https://api.twitterapi.io',
-  apiKey: process.env.TWITTER_API_KEY || '',
-  rateLimitMs: 50, // Paid tier (≥50k credits): 20 QPS = 50ms between requests
-};
+const TWITTER_API_BASE_URL = 'https://api.twitterapi.io';
+const TWITTER_RATE_LIMIT_MS = 50; // Paid tier (>=50k credits): 20 QPS
+const SAFE_YOUTUBE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
-// Track last Twitter API call for rate limiting
+// Serialized Twitter rate-limit reservation queue to prevent concurrent bursts
+let twitterRateLimitQueue: Promise<void> = Promise.resolve();
 let lastTwitterApiCall = 0;
 
 // Legacy Nitter instances (fallback, mostly non-functional as of 2025)
@@ -34,18 +32,65 @@ const NITTER_INSTANCES = [
   'nitter.privacydev.net',
 ];
 
+function getTwitterApiKey(): string {
+  return process.env.TWITTER_API_KEY || '';
+}
+
+function assertSafeYouTubeId(id: string, kind: 'channel' | 'video'): string {
+  if (!SAFE_YOUTUBE_ID_RE.test(id)) {
+    throw new Error(`Invalid YouTube ${kind} ID: ${id}`);
+  }
+  return id;
+}
+
+interface YouTubeJson3Event {
+  segs?: Array<{ utf8?: string }>;
+}
+
+interface LessWrongPost {
+  _id: string;
+  title?: string;
+  slug?: string;
+  postedAt?: string;
+  baseScore?: number;
+  user?: { username?: string; displayName?: string };
+  contents?: { html?: string; wordCount?: number };
+}
+
+interface BlueskyFeedItem {
+  post?: {
+    uri: string;
+    author?: { handle?: string; displayName?: string };
+    record?: { text?: string; createdAt?: string };
+    likeCount?: number;
+    repostCount?: number;
+    replyCount?: number;
+  };
+}
+
 // ============================================================================
 // FETCHER CLASS
 // ============================================================================
 
 export class AIIntelFetcher {
+  private readonly pool: PoolType;
+  private readonly ownsPool: boolean;
   private contentStore: ContentStore;
   private sourceStore: SourceStore;
   private rssParser: Parser;
-  
-  constructor(config: { dbUrl: string }) {
-    this.contentStore = new ContentStore(config.dbUrl);
-    this.sourceStore = new SourceStore(config.dbUrl);
+  private readonly rateLimitDelayMs: number;
+
+  constructor(config: { dbUrl: string; pool?: PoolType; rateLimitDelayMs?: number }) {
+    if (config.pool) {
+      this.pool = config.pool;
+      this.ownsPool = false;
+    } else {
+      this.pool = createDatabasePool(config.dbUrl);
+      this.ownsPool = true;
+    }
+    this.contentStore = new ContentStore(this.pool);
+    this.sourceStore = new SourceStore(this.pool);
+    this.rateLimitDelayMs = config.rateLimitDelayMs ?? 1000;
     this.rssParser = new Parser({
       customFields: {
         item: [
@@ -55,7 +100,13 @@ export class AIIntelFetcher {
       }
     });
   }
-  
+
+  async close(): Promise<void> {
+    if (this.ownsPool) {
+      await this.pool.end();
+    }
+  }
+
   /**
    * Fetch content from multiple sources
    */
@@ -76,7 +127,8 @@ export class AIIntelFetcher {
     }
 
     await Promise.all(Array.from(byType.values()).map(async (group) => {
-      for (const source of group) {
+      for (let i = 0; i < group.length; i++) {
+        const source = group[i];
         try {
           const content = await this.fetchSource(source);
 
@@ -84,7 +136,7 @@ export class AIIntelFetcher {
           for (const item of content) {
             await this.contentStore.upsert({
               sourceId: source.id!,
-              externalId: item.id || `${source.identifier}_${item.publishedAt.getTime()}`,
+              externalId: item.id ? String(item.id) : `${source.identifier}_${item.publishedAt.getTime()}`,
               url: item.url,
               title: item.title,
               contentText: item.content,
@@ -100,9 +152,10 @@ export class AIIntelFetcher {
 
           successful.push({ source: source.identifier, count: content.length });
 
-          // Rate limit between same-provider sources
-          await this.sleep(1000);
-
+          // Rate limit between same-provider sources (skip trailing sleep after last item)
+          if (i < group.length - 1 && this.rateLimitDelayMs > 0) {
+            await this.sleep(this.rateLimitDelayMs);
+          }
         } catch (error) {
           failed.push({
             source: source.identifier,
@@ -114,7 +167,7 @@ export class AIIntelFetcher {
 
     return { successful, failed };
   }
-  
+
   /**
    * Fetch from a single source
    */
@@ -140,14 +193,34 @@ export class AIIntelFetcher {
         throw new Error(`Unknown source type: ${source.type}`);
     }
   }
-  
+
   // ============================================================================
   // TWITTER (via TwitterAPI.io)
   // ============================================================================
 
+  private async reserveTwitterRateLimitSlot(): Promise<void> {
+    const prev = twitterRateLimitQueue;
+    let release!: () => void;
+    twitterRateLimitQueue = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+
+    await prev;
+    try {
+      const now = Date.now();
+      const timeSinceLastCall = now - lastTwitterApiCall;
+      if (timeSinceLastCall < TWITTER_RATE_LIMIT_MS) {
+        await this.sleep(TWITTER_RATE_LIMIT_MS - timeSinceLastCall);
+      }
+      lastTwitterApiCall = Date.now();
+    } finally {
+      release();
+    }
+  }
+
   async fetchTwitter(handle: string, authorName?: string): Promise<RawContent[]> {
     // Primary: TwitterAPI.io
-    if (TWITTER_API_CONFIG.apiKey) {
+    if (getTwitterApiKey()) {
       try {
         return await this.fetchTwitterViaAPI(handle, authorName);
       } catch (e) {
@@ -161,19 +234,14 @@ export class AIIntelFetcher {
   }
 
   private async fetchTwitterViaAPI(handle: string, authorName?: string): Promise<RawContent[]> {
-    // Rate limiting for TwitterAPI.io (free tier: 1 req/5s)
-    const now = Date.now();
-    const timeSinceLastCall = now - lastTwitterApiCall;
-    if (timeSinceLastCall < TWITTER_API_CONFIG.rateLimitMs) {
-      await this.sleep(TWITTER_API_CONFIG.rateLimitMs - timeSinceLastCall);
-    }
-    lastTwitterApiCall = Date.now();
+    const apiKey = getTwitterApiKey();
+    await this.reserveTwitterRateLimitSlot();
 
     const response = await fetch(
-      `${TWITTER_API_CONFIG.baseUrl}/twitter/user/last_tweets?userName=${encodeURIComponent(handle)}`,
+      `${TWITTER_API_BASE_URL}/twitter/user/last_tweets?userName=${encodeURIComponent(handle)}`,
       {
         headers: {
-          'X-API-Key': TWITTER_API_CONFIG.apiKey,
+          'X-API-Key': apiKey,
         },
       }
     );
@@ -235,7 +303,7 @@ export class AIIntelFetcher {
     for (const instance of NITTER_INSTANCES) {
       try {
         const feed = await this.rssParser.parseURL(
-          `https://${instance}/${handle}/rss`
+          `https://${instance}/${encodeURIComponent(handle)}/rss`
         );
 
         return feed.items.map(item => {
@@ -258,7 +326,7 @@ export class AIIntelFetcher {
             }
           };
         });
-      } catch (e) {
+      } catch {
         continue; // Try next instance
       }
     }
@@ -268,53 +336,37 @@ export class AIIntelFetcher {
 
   /**
    * Monitor Twitter accounts for new tweets using advanced_search endpoint
-   *
-   * This uses time-windowed queries for real-time monitoring:
-   * - Polls for tweets within a time window (e.g., last 5 minutes)
-   * - More efficient than last_tweets for detecting new content
-   * - Recommended polling intervals:
-   *   - High priority: 1-5 minutes
-   *   - Regular: 15-30 minutes
-   *   - Casual: 1-2 hours
-   *
-   * @param handles - List of Twitter handles to monitor
-   * @param sinceMinutes - How far back to search (default: 15 minutes)
-   * @param persist - Whether to store tweets in the database (default: true)
    */
   async monitorTwitter(
     handles: string[],
     sinceMinutes: number = 15,
     persist: boolean = true
   ): Promise<{ handle: string; tweets: RawContent[] }[]> {
-    if (!TWITTER_API_CONFIG.apiKey) {
+    const apiKey = getTwitterApiKey();
+    if (!apiKey) {
       throw new Error('Twitter API key required for monitoring');
     }
 
     const results: { handle: string; tweets: RawContent[] }[] = [];
     const now = new Date();
     const since = new Date(now.getTime() - sinceMinutes * 60 * 1000);
+    // Twitter `until:YYYY-MM-DD` is exclusive, so advance by 1 day to include today's tweets.
+    const untilExclusive = new Date(now.getTime() + 24 * 60 * 60 * 1000);
 
-    // Format dates for Twitter search: YYYY-MM-DD
     const sinceStr = since.toISOString().split('T')[0];
-    const untilStr = now.toISOString().split('T')[0];
+    const untilStr = untilExclusive.toISOString().split('T')[0];
 
     for (const handle of handles) {
-      // Rate limiting
-      const timeSinceLastCall = Date.now() - lastTwitterApiCall;
-      if (timeSinceLastCall < TWITTER_API_CONFIG.rateLimitMs) {
-        await this.sleep(TWITTER_API_CONFIG.rateLimitMs - timeSinceLastCall);
-      }
-      lastTwitterApiCall = Date.now();
+      await this.reserveTwitterRateLimitSlot();
 
       try {
-        // Build advanced search query: from:handle since:date until:date
         const query = `from:${handle} since:${sinceStr} until:${untilStr}`;
 
         const response = await fetch(
-          `${TWITTER_API_CONFIG.baseUrl}/twitter/tweet/advanced_search?query=${encodeURIComponent(query)}&queryType=Latest`,
+          `${TWITTER_API_BASE_URL}/twitter/tweet/advanced_search?query=${encodeURIComponent(query)}&queryType=Latest`,
           {
             headers: {
-              'X-API-Key': TWITTER_API_CONFIG.apiKey,
+              'X-API-Key': apiKey,
             },
           }
         );
@@ -344,7 +396,7 @@ export class AIIntelFetcher {
 
         const tweets = (data.tweets || [])
           .filter(t => !t.isReply)
-          .filter(t => new Date(t.createdAt) >= since) // Double-check time window
+          .filter(t => new Date(t.createdAt) >= since)
           .map(tweet => ({
             id: tweet.id,
             source: `twitter:${handle}`,
@@ -365,7 +417,6 @@ export class AIIntelFetcher {
 
         results.push({ handle, tweets });
 
-        // Persist tweets if requested
         if (persist && tweets.length > 0) {
           const sources = await this.sourceStore.getByType('twitter');
           const source = sources.find(s => s.identifier.toLowerCase() === handle.toLowerCase());
@@ -384,7 +435,6 @@ export class AIIntelFetcher {
             }
           }
         }
-
       } catch (error) {
         console.warn(`Monitor ${handle} failed:`, error);
         results.push({ handle, tweets: [] });
@@ -397,16 +447,16 @@ export class AIIntelFetcher {
   // ============================================================================
   // SUBSTACK
   // ============================================================================
-  
+
   async fetchSubstack(feedUrl: string, authorName?: string): Promise<RawContent[]> {
     const feed = await this.rssParser.parseURL(feedUrl);
-    
+
     return feed.items.map(item => {
       // Substack includes full content in content:encoded
       const fullContent = item.contentEncoded || item.content || '';
       const dom = new JSDOM(fullContent);
       const textContent = dom.window.document.body.textContent?.trim() || '';
-      
+
       return {
         id: item.guid || item.link || '',
         source: `substack:${new URL(feedUrl).hostname}`,
@@ -418,40 +468,59 @@ export class AIIntelFetcher {
         publishedAt: new Date(item.pubDate || Date.now()),
         metadata: {
           htmlContent: fullContent,
-          wordCount: textContent.split(/\s+/).length
+          wordCount: textContent ? textContent.split(/\s+/).length : 0
         }
       };
     });
   }
-  
+
   // ============================================================================
   // YOUTUBE
   // ============================================================================
-  
+
   async fetchYouTube(channelId: string, authorName?: string): Promise<RawContent[]> {
+    const safeChannelId = assertSafeYouTubeId(channelId, 'channel');
     try {
-      // Get recent videos
-      const output = execSync(
-        `yt-dlp --flat-playlist -j --playlist-end 20 "https://www.youtube.com/channel/${channelId}/videos" 2>/dev/null`,
-        { maxBuffer: 10 * 1024 * 1024, timeout: 60000 }
+      // Get recent videos without invoking a shell (prevents command injection)
+      const output = execFileSync(
+        'yt-dlp',
+        [
+          '--flat-playlist',
+          '-j',
+          '--playlist-end',
+          '20',
+          `https://www.youtube.com/channel/${safeChannelId}/videos`,
+        ],
+        { maxBuffer: 10 * 1024 * 1024, timeout: 60000, stdio: ['ignore', 'pipe', 'ignore'] }
       );
-      
+
       const videos = output
         .toString()
         .trim()
         .split('\n')
         .filter(Boolean)
-        .map(line => JSON.parse(line));
-      
+        .map(line => JSON.parse(line) as {
+          id?: string;
+          uploader?: string;
+          title?: string;
+          description?: string;
+          timestamp?: number;
+          duration?: number;
+        });
+
       // Fetch transcripts for each video
       const results: RawContent[] = [];
-      
-      for (const video of videos.slice(0, 10)) { // Limit to 10 for transcripts
+      const slice = videos.slice(0, 10);
+
+      for (let i = 0; i < slice.length; i++) {
+        const video = slice[i];
+        if (!video.id || !SAFE_YOUTUBE_ID_RE.test(video.id)) continue;
+
         const transcript = await this.fetchYouTubeTranscript(video.id);
-        
+
         results.push({
           id: video.id,
-          source: `youtube:${channelId}`,
+          source: `youtube:${safeChannelId}`,
           sourceType: 'youtube' as SourceType,
           author: authorName || video.uploader || '',
           title: video.title,
@@ -464,56 +533,65 @@ export class AIIntelFetcher {
             description: video.description
           }
         });
-        
-        await this.sleep(500); // Rate limit
+
+        if (i < slice.length - 1 && this.rateLimitDelayMs > 0) {
+          await this.sleep(Math.min(500, this.rateLimitDelayMs));
+        }
       }
-      
+
       return results;
     } catch (e) {
       throw new Error(`Failed to fetch YouTube: ${e}`);
     }
   }
-  
+
   private async fetchYouTubeTranscript(videoId: string): Promise<string | null> {
-    const tempFile = `/tmp/${videoId}.en.json3`;
+    const safeVideoId = assertSafeYouTubeId(videoId, 'video');
+    const tempFile = path.join('/tmp', `${safeVideoId}.en.json3`);
     try {
-      // Use yt-dlp to get subtitles
-      const output = execSync(
-        `yt-dlp --skip-download --write-auto-sub --sub-lang en --sub-format json3 -o "/tmp/%(id)s" "https://youtube.com/watch?v=${videoId}" 2>/dev/null && cat ${tempFile} 2>/dev/null`,
-        { maxBuffer: 10 * 1024 * 1024, timeout: 30000 }
+      execFileSync(
+        'yt-dlp',
+        [
+          '--skip-download',
+          '--write-auto-sub',
+          '--sub-lang',
+          'en',
+          '--sub-format',
+          'json3',
+          '-o',
+          '/tmp/%(id)s',
+          `https://youtube.com/watch?v=${safeVideoId}`,
+        ],
+        { maxBuffer: 10 * 1024 * 1024, timeout: 30000, stdio: ['ignore', 'pipe', 'ignore'] }
       );
 
-      const data = JSON.parse(output.toString());
+      const raw = await readFile(tempFile, 'utf8');
+      const data = JSON.parse(raw) as { events?: YouTubeJson3Event[] };
       const text = data.events
-        ?.filter((e: any) => e.segs)
-        .map((e: any) => e.segs.map((s: any) => s.utf8).join(''))
+        ?.filter((e): e is Required<YouTubeJson3Event> => Array.isArray(e.segs))
+        .map((e) => e.segs.map((s) => s.utf8 ?? '').join(''))
         .join(' ');
 
       return text || null;
     } catch {
       return null;
     } finally {
-      // Clean up temp file
-      try {
-        execSync(`rm -f ${tempFile} 2>/dev/null`);
-      } catch {
-        // Ignore cleanup errors
-      }
+      await rm(tempFile, { force: true }).catch(() => {});
     }
   }
-  
+
   // ============================================================================
   // BLOG (RSS/Atom)
   // ============================================================================
-  
+
   async fetchBlog(feedUrl: string, authorName?: string): Promise<RawContent[]> {
     const feed = await this.rssParser.parseURL(feedUrl);
-    
+
     return feed.items.map(item => {
       const fullContent = item.contentEncoded || item.content || '';
       const dom = new JSDOM(fullContent);
       const textContent = dom.window.document.body.textContent?.trim() || '';
-      
+
       return {
         id: item.guid || item.link || '',
         source: `blog:${new URL(feedUrl).hostname}`,
@@ -529,14 +607,14 @@ export class AIIntelFetcher {
       };
     });
   }
-  
+
   // ============================================================================
   // PODCAST
   // ============================================================================
-  
+
   async fetchPodcast(feedUrl: string, authorName?: string): Promise<RawContent[]> {
     const feed = await this.rssParser.parseURL(feedUrl);
-    
+
     return feed.items.map(item => ({
       id: item.guid || item.link || '',
       source: `podcast:${feed.title || new URL(feedUrl).hostname}`,
@@ -553,14 +631,12 @@ export class AIIntelFetcher {
       }
     }));
   }
-  
+
   // ============================================================================
   // LESSWRONG / ALIGNMENT FORUM
   // ============================================================================
-  
+
   async fetchLessWrong(tag: string = 'ai'): Promise<RawContent[]> {
-    // LessWrong API uses tag slugs (e.g., "ai-safety") not tag IDs
-    // Using filterSettings for more reliable tag filtering
     const query = `
       query GetPosts($tagSlug: String) {
         posts(input: {
@@ -591,14 +667,20 @@ export class AIIntelFetcher {
         variables: { tagSlug: tag }
       })
     });
-    
-    const data = await response.json();
+
+    if (!response.ok) {
+      throw new Error(`LessWrong API error: ${response.status}`);
+    }
+
+    const data = (await response.json()) as {
+      data?: { posts?: { results?: LessWrongPost[] } };
+    };
     const posts = data.data?.posts?.results || [];
-    
-    return posts.map((post: any) => {
+
+    return posts.map((post) => {
       const dom = new JSDOM(post.contents?.html || '');
       const textContent = dom.window.document.body.textContent?.trim() || '';
-      
+
       return {
         id: post._id,
         source: 'lesswrong',
@@ -607,7 +689,7 @@ export class AIIntelFetcher {
         title: post.title,
         content: textContent,
         url: `https://www.lesswrong.com/posts/${post._id}/${post.slug}`,
-        publishedAt: new Date(post.postedAt),
+        publishedAt: new Date(post.postedAt || Date.now()),
         metadata: {
           score: post.baseScore,
           wordCount: post.contents?.wordCount
@@ -615,14 +697,13 @@ export class AIIntelFetcher {
       };
     });
   }
-  
+
   // ============================================================================
   // ARXIV
   // ============================================================================
-  
+
   async fetchArxiv(query: string): Promise<RawContent[]> {
     // If query looks like a category (e.g., "cs.AI"), format for arXiv API
-    // arXiv expects "cat:cs.AI" for category search
     const searchQuery = query.match(/^[a-z]+\.[A-Z]+$/i)
       ? `cat:${query}`
       : query;
@@ -634,12 +715,15 @@ export class AIIntelFetcher {
       sortBy: 'submittedDate',
       sortOrder: 'descending'
     });
-    
+
     const response = await fetch(`http://export.arxiv.org/api/query?${params}`);
+    if (!response.ok) {
+      throw new Error(`arXiv API error: ${response.status}`);
+    }
     const xml = await response.text();
-    
+
     const feed = await this.rssParser.parseString(xml);
-    
+
     return feed.items.map(item => ({
       id: item.id?.split('/abs/')[1] || item.guid || '',
       source: 'arxiv',
@@ -655,43 +739,46 @@ export class AIIntelFetcher {
       }
     }));
   }
-  
+
   // ============================================================================
   // BLUESKY
   // ============================================================================
-  
+
   async fetchBluesky(handle: string, authorName?: string): Promise<RawContent[]> {
     // Use AT Protocol public API
     const response = await fetch(
-      `https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed?actor=${handle}&limit=50`
+      `https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed?actor=${encodeURIComponent(handle)}&limit=50`
     );
-    
+
     if (!response.ok) {
       throw new Error(`Bluesky API error: ${response.status}`);
     }
-    
-    const data = await response.json();
-    
-    return data.feed.map((item: any) => ({
-      id: item.post.uri,
-      source: `bluesky:${handle}`,
-      sourceType: 'bluesky' as SourceType,
-      author: authorName || item.post.author.displayName || handle,
-      content: item.post.record.text,
-      url: `https://bsky.app/profile/${item.post.author.handle}/post/${item.post.uri.split('/').pop()}`,
-      publishedAt: new Date(item.post.record.createdAt),
-      metadata: {
-        likes: item.post.likeCount,
-        reposts: item.post.repostCount,
-        replies: item.post.replyCount
-      }
-    }));
+
+    const data = (await response.json()) as { feed?: BlueskyFeedItem[] };
+    const feed = Array.isArray(data.feed) ? data.feed : [];
+
+    return feed
+      .filter((item): item is { post: NonNullable<BlueskyFeedItem['post']> } => Boolean(item.post))
+      .map((item) => ({
+        id: item.post.uri,
+        source: `bluesky:${handle}`,
+        sourceType: 'bluesky' as SourceType,
+        author: authorName || item.post.author?.displayName || handle,
+        content: item.post.record?.text || '',
+        url: `https://bsky.app/profile/${item.post.author?.handle || handle}/post/${item.post.uri.split('/').pop()}`,
+        publishedAt: new Date(item.post.record?.createdAt || Date.now()),
+        metadata: {
+          likes: item.post.likeCount,
+          reposts: item.post.repostCount,
+          replies: item.post.replyCount
+        }
+      }));
   }
-  
+
   // ============================================================================
   // UTILITIES
   // ============================================================================
-  
+
   private sleep(ms: number): Promise<void> {
     return new Promise(resolve => setTimeout(resolve, ms));
   }
@@ -705,101 +792,105 @@ export async function seedSources(dbUrl: string): Promise<void> {
   const store = new SourceStore(dbUrl);
   let count = 0;
 
-  // Twitter sources
-  for (const source of sourcesData.twitter) {
-    await store.upsert({
-      type: 'twitter',
-      identifier: source.handle,
-      authorName: source.name,
-      category: source.category as ContentCategory,
-      fetchFrequencyHours: source.priority === 'high' ? 4 : 6
-    });
-    count++;
-  }
+  try {
+    // Twitter sources
+    for (const source of sourcesData.twitter) {
+      await store.upsert({
+        type: 'twitter',
+        identifier: source.handle,
+        authorName: source.name,
+        category: source.category as ContentCategory,
+        fetchFrequencyHours: source.priority === 'high' ? 4 : 6
+      });
+      count++;
+    }
 
-  // Substack sources
-  for (const source of sourcesData.substack) {
-    await store.upsert({
-      type: 'substack',
-      identifier: source.url,
-      authorName: source.author,
-      category: source.category as ContentCategory,
-      fetchFrequencyHours: source.tier === 1 ? 6 : 12
-    });
-    count++;
-  }
+    // Substack sources
+    for (const source of sourcesData.substack) {
+      await store.upsert({
+        type: 'substack',
+        identifier: source.url,
+        authorName: source.author,
+        category: source.category as ContentCategory,
+        fetchFrequencyHours: source.tier === 1 ? 6 : 12
+      });
+      count++;
+    }
 
-  // YouTube channels
-  for (const source of sourcesData.youtube) {
-    await store.upsert({
-      type: 'youtube',
-      identifier: source.id,
-      authorName: source.name,
-      category: source.category as ContentCategory,
-      fetchFrequencyHours: 24
-    });
-    count++;
-  }
+    // YouTube channels
+    for (const source of sourcesData.youtube) {
+      await store.upsert({
+        type: 'youtube',
+        identifier: source.id,
+        authorName: source.name,
+        category: source.category as ContentCategory,
+        fetchFrequencyHours: 24
+      });
+      count++;
+    }
 
-  // Blogs
-  for (const source of sourcesData.blog) {
-    await store.upsert({
-      type: 'blog',
-      identifier: source.url,
-      authorName: source.author,
-      category: source.category as ContentCategory,
-      fetchFrequencyHours: 24
-    });
-    count++;
-  }
+    // Blogs
+    for (const source of sourcesData.blog) {
+      await store.upsert({
+        type: 'blog',
+        identifier: source.url,
+        authorName: source.author,
+        category: source.category as ContentCategory,
+        fetchFrequencyHours: 24
+      });
+      count++;
+    }
 
-  // LessWrong tags
-  for (const source of sourcesData.lesswrong) {
-    await store.upsert({
-      type: 'lesswrong',
-      identifier: source.tag,
-      authorName: source.name,
-      category: (source.category || 'safety') as ContentCategory,
-      fetchFrequencyHours: 12
-    });
-    count++;
-  }
+    // LessWrong tags
+    for (const source of sourcesData.lesswrong) {
+      await store.upsert({
+        type: 'lesswrong',
+        identifier: source.tag,
+        authorName: source.name,
+        category: (source.category || 'safety') as ContentCategory,
+        fetchFrequencyHours: 12
+      });
+      count++;
+    }
 
-  // arXiv categories
-  for (const source of sourcesData.arxiv) {
-    await store.upsert({
-      type: 'arxiv',
-      identifier: source.category,
-      authorName: source.name,
-      category: 'academic' as ContentCategory,
-      fetchFrequencyHours: 24
-    });
-    count++;
-  }
+    // arXiv categories
+    for (const source of sourcesData.arxiv) {
+      await store.upsert({
+        type: 'arxiv',
+        identifier: source.category,
+        authorName: source.name,
+        category: 'academic' as ContentCategory,
+        fetchFrequencyHours: 24
+      });
+      count++;
+    }
 
-  // Bluesky handles
-  for (const source of sourcesData.bluesky) {
-    await store.upsert({
-      type: 'bluesky',
-      identifier: source.handle,
-      authorName: source.name,
-      category: source.category as ContentCategory,
-      fetchFrequencyHours: 6
-    });
-    count++;
-  }
+    // Bluesky handles
+    for (const source of sourcesData.bluesky) {
+      await store.upsert({
+        type: 'bluesky',
+        identifier: source.handle,
+        authorName: source.name,
+        category: source.category as ContentCategory,
+        fetchFrequencyHours: 6
+      });
+      count++;
+    }
 
-  // Podcasts
-  for (const source of sourcesData.podcast) {
-    await store.upsert({
-      type: 'podcast',
-      identifier: source.rss,
-      authorName: source.name,
-      category: source.category as ContentCategory,
-      fetchFrequencyHours: 48
-    });
-    count++;
-  }
+    // Podcasts
+    for (const source of sourcesData.podcast) {
+      await store.upsert({
+        type: 'podcast',
+        identifier: source.rss,
+        authorName: source.name,
+        category: source.category as ContentCategory,
+        fetchFrequencyHours: 48
+      });
+      count++;
+    }
 
-  console.log(`Sources seeded successfully: ${count} sources added`);
+    console.log(`Seeded ${count} sources`);
+  } finally {
+    await store.close();
+  }
 }

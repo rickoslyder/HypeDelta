@@ -1,54 +1,56 @@
 /**
  * Type Definitions for AI Intelligence Extraction System
+ *
+ * Canonical enum unions are defined once in `./core/enums` and re-exported here.
  */
 
-// ============================================================================
-// SOURCE TYPES
-// ============================================================================
+import type {
+  SourceType,
+  AuthorCategory,
+  ContentCategory,
+  Topic,
+  ContentType,
+  ClaimType,
+  Stance,
+  Timeframe,
+  EvidenceQuality,
+  PredictionStatus,
+} from './core/enums';
 
-export type SourceType = 
-  | 'twitter'
-  | 'substack'
-  | 'youtube'
-  | 'blog'
-  | 'podcast'
-  | 'lesswrong'
-  | 'arxiv'
-  | 'bluesky';
+export type {
+  SourceType,
+  AuthorCategory,
+  ContentCategory,
+  Topic,
+  ContentType,
+  ClaimType,
+  Stance,
+  Timeframe,
+  EvidenceQuality,
+  PredictionStatus,
+};
 
-export type AuthorCategory = 
-  | 'lab-researcher'
-  | 'critic'
-  | 'academic'
-  | 'independent'
-  | 'journalist'
-  | 'unknown';
-
-export type ContentCategory =
-  | 'anthropic'
-  | 'openai'
-  | 'deepmind'
-  | 'meta'
-  | 'xai'
-  | 'mistral'
-  | 'cohere'
-  | 'huggingface'
-  | 'ai2'
-  | 'nvidia'
-  | 'stability'
-  | 'together'
-  | 'reka'
-  | 'critics'
-  | 'safety'
-  | 'academic'
-  | 'independent';
+export {
+  SOURCE_TYPES,
+  AUTHOR_CATEGORIES,
+  CONTENT_CATEGORIES,
+  TOPICS,
+  CONTENT_TYPES,
+  CLAIM_TYPES,
+  STANCES,
+  TIMEFRAMES,
+  EVIDENCE_QUALITIES,
+  PREDICTION_STATUSES,
+  LAB_CATEGORIES,
+  CRITIC_CATEGORIES,
+} from './core/enums';
 
 // ============================================================================
 // CONTENT TYPES
 // ============================================================================
 
 export interface RawContent {
-  id?: string;
+  id?: string | number;
   sourceId?: number;  // Database source ID (from sources table)
   source: string;
   sourceType: SourceType;
@@ -57,7 +59,7 @@ export interface RawContent {
   title?: string;
   url?: string;
   publishedAt: Date;
-  metadata?: Record<string, any>;
+  metadata?: Record<string, unknown>;
 }
 
 export interface FilteredContent extends RawContent {
@@ -70,59 +72,8 @@ export interface FilteredContent extends RawContent {
 }
 
 // ============================================================================
-// TOPIC & CONTENT TYPE
-// ============================================================================
-
-export type Topic = 
-  | 'scaling'
-  | 'reasoning'
-  | 'agents'
-  | 'safety'
-  | 'interpretability'
-  | 'multimodal'
-  | 'rlhf'
-  | 'robotics'
-  | 'benchmarks'
-  | 'infrastructure'
-  | 'policy'
-  | 'general'
-  | 'other';
-
-export type ContentType = 
-  | 'prediction'
-  | 'research-hint'
-  | 'opinion'
-  | 'factual'
-  | 'critique'
-  | 'meta'
-  | 'noise';
-
-// ============================================================================
 // CLAIM TYPES
 // ============================================================================
-
-export type ClaimType = 
-  | 'fact'
-  | 'prediction'
-  | 'hint'
-  | 'opinion'
-  | 'critique'
-  | 'question';
-
-export type Stance = 'bullish' | 'bearish' | 'neutral';
-
-export type Timeframe = 
-  | 'near-term'      // < 1 year
-  | 'medium-term'    // 1-3 years
-  | 'long-term'      // 3-10 years
-  | 'unspecified'
-  | null;
-
-export type EvidenceQuality = 
-  | 'strong'
-  | 'moderate'
-  | 'weak'
-  | 'appeal-to-authority';
 
 export interface ExtractedClaim {
   id?: string;
@@ -162,6 +113,7 @@ export interface HypeDelta {
   confidence: number;         // based on sample size
   labSampleSize?: number;
   criticSampleSize?: number;
+  interpretation?: string;
 }
 
 export interface Disagreement {
@@ -209,14 +161,6 @@ export interface TopicConsensus {
 // ============================================================================
 // PREDICTION TYPES
 // ============================================================================
-
-export type PredictionStatus = 
-  | 'verified'
-  | 'falsified'
-  | 'partially-verified'
-  | 'too-early'
-  | 'unfalsifiable'
-  | 'ambiguous';
 
 export interface Prediction {
   id?: string;
@@ -292,7 +236,7 @@ export interface ProcessingResult {
 
 export interface BatchResult<T> {
   successful: T[];
-  failed: { item: any; error: string }[];
+  failed: { item: unknown; error: string }[];
 }
 
 // ============================================================================

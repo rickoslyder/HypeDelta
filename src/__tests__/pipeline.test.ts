@@ -130,8 +130,47 @@ describe('AIIntelOrchestrator', () => {
       expect(statements).toContain('BEGIN');
       expect(statements).toContain('COMMIT');
       // The direct-extracted claim resolves to the stored content via its URL
-      // and is persisted (not dropped).
+      // and is persisted (not dropped) WITH its embedding inside the same transaction.
       expect(statements.some((s: string) => s.includes('INSERT INTO extracted_claims'))).toBe(true);
+      expect(statements.some((s: string) => s.includes('INSERT INTO content_embeddings'))).toBe(true);
+    });
+
+    it('marks both relevant AND pre-filtered noise content processed atomically inside the transaction', async () => {
+      const pool = (orchestrator.contentStore as any).pool;
+      const batch = [
+        {
+          id: 10,
+          source: 'twitter',
+          sourceType: 'twitter' as const,
+          author: 'noisy',
+          content: 'RT @foo short noise',
+          publishedAt: new Date(),
+        },
+        {
+          id: 20,
+          source: 'twitter',
+          sourceType: 'twitter' as const,
+          author: 'researcher',
+          content: 'Substantive AI reasoning benchmark claim that passes the minimum length prefilter.',
+          url: 'https://example.com/20',
+          publishedAt: new Date(),
+        },
+      ];
+
+      await orchestrator.processBatch(batch);
+
+      const calls = (pool.query as any).mock.calls;
+      const beginIdx = calls.findIndex((c: any[]) => c[0] === 'BEGIN');
+      const commitIdx = calls.findIndex((c: any[]) => c[0] === 'COMMIT');
+      const markIndices = calls
+        .map((c: any[], idx: number) => (String(c[0]).includes('UPDATE content SET processed_at') ? idx : -1))
+        .filter((idx: number) => idx >= 0);
+
+      // Exactly ONE markProcessed call, strictly inside BEGIN..COMMIT, covering BOTH IDs 10 and 20
+      expect(markIndices).toHaveLength(1);
+      expect(markIndices[0]).toBeGreaterThan(beginIdx);
+      expect(markIndices[0]).toBeLessThan(commitIdx);
+      expect(calls[markIndices[0]][1][0]).toEqual(expect.arrayContaining([10, 20]));
     });
 
     it('rolls back and rethrows when a write fails', async () => {

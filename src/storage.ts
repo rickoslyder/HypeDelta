@@ -1,17 +1,18 @@
 /**
- * Storage Layer
+ * Storage Layer (Single PostgreSQL State Owner for Worker & CLI)
  *
  * PostgreSQL with pgvector for:
  * - Content storage
  * - Claim storage with embeddings
  * - Synthesis results
  * - Prediction tracking
+ * - Source metadata
  */
 
 import pg from 'pg';
 const { Pool } = pg;
-type PoolType = InstanceType<typeof Pool>;
-type DbClient = pg.PoolClient;
+export type PoolType = InstanceType<typeof Pool>;
+export type DbClient = pg.PoolClient;
 
 import type { SourceType, ContentCategory } from './types';
 
@@ -45,7 +46,7 @@ export interface Content {
   fetchedAt?: Date;
   processedAt?: Date;  // Track when content was processed
   wordCount?: number;
-  metadata?: Record<string, any>;
+  metadata?: Record<string, unknown>;
 }
 
 export interface FilteredContent extends Content {
@@ -64,7 +65,7 @@ export interface ExtractedClaim {
   stance: string;
   bullishness: number;
   confidence: number;
-  timeframe?: string;
+  timeframe?: string | null;
   targetEntity?: string;
   evidenceProvided?: string;
   quoteworthiness?: number;
@@ -86,9 +87,9 @@ export interface SynthesisResult {
   id?: number;
   generatedAt: Date;
   lookbackDays: number;
-  syntheses: any[];
-  hypeAssessment: any;
-  digest?: any;
+  syntheses: unknown[];
+  hypeAssessment: unknown;
+  digest?: unknown;
 }
 
 export interface Prediction {
@@ -107,27 +108,38 @@ export interface Prediction {
 }
 
 // ============================================================================
-// BASE STORE
+// POOL FACTORY & BASE STORE
 // ============================================================================
+
+export function createDatabasePool(connectionString: string): PoolType {
+  return new Pool({ connectionString });
+}
 
 class BaseStore {
   protected pool: PoolType;
+  private readonly ownsPool: boolean;
 
-  constructor(connectionString: string) {
-    this.pool = new Pool({ connectionString });
+  constructor(connectionStringOrPool: string | PoolType) {
+    if (typeof connectionStringOrPool === 'string') {
+      this.pool = new Pool({ connectionString: connectionStringOrPool });
+      this.ownsPool = true;
+    } else {
+      this.pool = connectionStringOrPool;
+      this.ownsPool = false;
+    }
   }
 
-  async query<T>(sql: string, params?: any[], client?: DbClient): Promise<T[]> {
+  async query<T>(sql: string, params?: unknown[], client?: DbClient): Promise<T[]> {
     const result = await (client ?? this.pool).query(sql, params);
-    return result.rows;
+    return result.rows as T[];
   }
 
-  async queryOne<T>(sql: string, params?: any[], client?: DbClient): Promise<T | null> {
+  async queryOne<T>(sql: string, params?: unknown[], client?: DbClient): Promise<T | null> {
     const rows = await this.query<T>(sql, params, client);
     return rows[0] || null;
   }
 
-  async execute(sql: string, params?: any[], client?: DbClient): Promise<void> {
+  async execute(sql: string, params?: unknown[], client?: DbClient): Promise<void> {
     await (client ?? this.pool).query(sql, params);
   }
 
@@ -137,6 +149,15 @@ class BaseStore {
    */
   async connect(): Promise<DbClient> {
     return this.pool.connect();
+  }
+
+  /**
+   * Close the underlying pool if this store owns it.
+   */
+  async close(): Promise<void> {
+    if (this.ownsPool) {
+      await this.pool.end();
+    }
   }
 }
 
@@ -155,7 +176,7 @@ export class ContentStore extends BaseStore {
         content_text = EXCLUDED.content_text,
         content_html = EXCLUDED.content_html,
         word_count = EXCLUDED.word_count,
-        metadata = EXCLUDED.metadata,
+        metadata = COALESCE(content.metadata, '{}'::jsonb) || COALESCE(EXCLUDED.metadata, '{}'::jsonb),
         fetched_at = NOW()
       RETURNING id
     `, [
@@ -174,16 +195,16 @@ export class ContentStore extends BaseStore {
 
     return result!.id;
   }
-  
+
   async upsertMany(contents: Content[]): Promise<void> {
     for (const content of contents) {
       await this.upsert(content);
     }
   }
-  
+
   async getRecent(days: number, sourceTypes?: string[]): Promise<Content[]> {
     const safeDays = Math.max(0, Math.floor(Number(days) || 0));
-    const params: any[] = [safeDays];
+    const params: unknown[] = [safeDays];
 
     let sql = `
       SELECT c.*, s.type as source_type, s.author_name, s.category
@@ -201,7 +222,7 @@ export class ContentStore extends BaseStore {
 
     return this.query<Content>(sql, params);
   }
-  
+
   async getBySource(sourceId: number, limit = 100): Promise<Content[]> {
     return this.query<Content>(`
       SELECT * FROM content
@@ -252,7 +273,7 @@ export class ClaimStore extends BaseStore {
         claim_text = EXCLUDED.claim_text,
         bullishness = EXCLUDED.bullishness,
         confidence = EXCLUDED.confidence,
-        metadata = EXCLUDED.metadata
+        metadata = COALESCE(extracted_claims.metadata, '{}'::jsonb) || COALESCE(EXCLUDED.metadata, '{}'::jsonb)
     `, [
       id,
       claim.contentId,
@@ -278,19 +299,19 @@ export class ClaimStore extends BaseStore {
     ], client);
 
     // Store embedding if present
-    if (claim.embedding) {
+    if (claim.embedding && claim.embedding.length > 0) {
       await this.storeEmbedding(id, claim.claimText, claim.embedding, client);
     }
 
     return id;
   }
-  
+
   async upsertMany(claims: EnrichedClaim[]): Promise<void> {
     for (const claim of claims) {
       await this.upsert(claim);
     }
   }
-  
+
   async getRecent(days: number): Promise<ExtractedClaim[]> {
     const safeDays = Math.max(0, Math.floor(Number(days) || 0));
     return this.query<ExtractedClaim>(`
@@ -302,7 +323,7 @@ export class ClaimStore extends BaseStore {
 
   async getByTopic(topic: string, days?: number): Promise<ExtractedClaim[]> {
     let sql = `SELECT * FROM extracted_claims WHERE topic = $1`;
-    const params: any[] = [topic];
+    const params: unknown[] = [topic];
 
     if (days) {
       params.push(Math.max(0, Math.floor(Number(days) || 0)));
@@ -316,7 +337,7 @@ export class ClaimStore extends BaseStore {
 
   async getByAuthorCategory(category: string, days?: number): Promise<ExtractedClaim[]> {
     let sql = `SELECT * FROM extracted_claims WHERE author_category = $1`;
-    const params: any[] = [category];
+    const params: unknown[] = [category];
 
     if (days) {
       params.push(Math.max(0, Math.floor(Number(days) || 0)));
@@ -327,14 +348,14 @@ export class ClaimStore extends BaseStore {
 
     return this.query<ExtractedClaim>(sql, params);
   }
-  
+
   async findSimilar(embedding: number[], options: {
     limit?: number;
     excludeId?: string;
     minSimilarity?: number;
   } = {}): Promise<{ claim: ExtractedClaim; similarity: number }[]> {
     const { limit = 5, excludeId, minSimilarity = 0.5 } = options;
-    
+
     // Using pgvector cosine distance
     let sql = `
       SELECT 
@@ -344,25 +365,25 @@ export class ClaimStore extends BaseStore {
       JOIN extracted_claims c ON c.id = e.content_id::text
       WHERE 1 - (e.embedding <=> $1::vector) > $2
     `;
-    
-    const params: any[] = [`[${embedding.join(',')}]`, minSimilarity];
-    
+
+    const params: unknown[] = [`[${embedding.join(',')}]`, minSimilarity];
+
     if (excludeId) {
       sql += ` AND c.id != $3`;
       params.push(excludeId);
     }
-    
+
     sql += ` ORDER BY e.embedding <=> $1::vector LIMIT $${params.length + 1}`;
     params.push(limit);
-    
+
     const rows = await this.query<ExtractedClaim & { similarity: number }>(sql, params);
-    
+
     return rows.map(row => ({
       claim: row,
       similarity: row.similarity
     }));
   }
-  
+
   async storeEmbedding(claimId: string, text: string, embedding: number[], client?: DbClient): Promise<void> {
     await this.execute(`
       INSERT INTO content_embeddings (content_id, chunk_index, chunk_text, embedding)
@@ -372,7 +393,7 @@ export class ClaimStore extends BaseStore {
         embedding = EXCLUDED.embedding
     `, [claimId, text, `[${embedding.join(',')}]`], client);
   }
-  
+
   private generateId(): string {
     return `claim_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
   }
@@ -396,10 +417,10 @@ export class SynthesisStore extends BaseStore {
       JSON.stringify(result.hypeAssessment),
       result.digest ? JSON.stringify(result.digest) : null
     ]);
-    
+
     return row!.id;
   }
-  
+
   async getLatest(): Promise<SynthesisResult | null> {
     return this.queryOne<SynthesisResult>(`
       SELECT * FROM synthesis_results
@@ -407,7 +428,7 @@ export class SynthesisStore extends BaseStore {
       LIMIT 1
     `);
   }
-  
+
   async getRecent(count = 10): Promise<SynthesisResult[]> {
     return this.query<SynthesisResult>(`
       SELECT * FROM synthesis_results
@@ -421,10 +442,19 @@ export class SynthesisStore extends BaseStore {
 // PREDICTION TRACKER
 // ============================================================================
 
+interface AccuracyStatsRow {
+  total: string;
+  verified: string;
+  falsified: string;
+  partially_verified: string;
+  pending: string;
+  avg_accuracy: string | null;
+}
+
 export class PredictionTracker extends BaseStore {
   async record(prediction: Prediction): Promise<string> {
     const id = prediction.id || `pred_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
-    
+
     await this.execute(`
       INSERT INTO predictions (
         id, claim_id, text, author, confidence, timeframe,
@@ -441,10 +471,10 @@ export class PredictionTracker extends BaseStore {
       prediction.topic,
       prediction.madeAt
     ]);
-    
+
     return id;
   }
-  
+
   async updateStatus(id: string, status: string, accuracyScore?: number, evidence?: string): Promise<void> {
     await this.execute(`
       UPDATE predictions SET
@@ -455,25 +485,25 @@ export class PredictionTracker extends BaseStore {
       WHERE id = $1
     `, [id, status, accuracyScore, evidence]);
   }
-  
+
   async getPending(timeframe?: string): Promise<Prediction[]> {
     let sql = `
       SELECT * FROM predictions
       WHERE status IS NULL OR status = 'too-early'
     `;
-    
-    const params: any[] = [];
-    
+
+    const params: unknown[] = [];
+
     if (timeframe) {
       sql += ` AND timeframe = $1`;
       params.push(timeframe);
     }
-    
+
     sql += ` ORDER BY made_at ASC`;
-    
+
     return this.query<Prediction>(sql, params);
   }
-  
+
   async getByAuthor(author: string): Promise<Prediction[]> {
     return this.query<Prediction>(`
       SELECT * FROM predictions
@@ -481,7 +511,7 @@ export class PredictionTracker extends BaseStore {
       ORDER BY made_at DESC
     `, [author]);
   }
-  
+
   async getAccuracyStats(author?: string): Promise<{
     total: number;
     verified: number;
@@ -491,14 +521,14 @@ export class PredictionTracker extends BaseStore {
     averageAccuracy: number;
   }> {
     let whereClause = '';
-    const params: any[] = [];
-    
+    const params: unknown[] = [];
+
     if (author) {
       whereClause = 'WHERE author = $1';
       params.push(author);
     }
-    
-    const row = await this.queryOne<any>(`
+
+    const row = await this.queryOne<AccuracyStatsRow>(`
       SELECT
         COUNT(*) as total,
         COUNT(*) FILTER (WHERE status = 'verified') as verified,
@@ -509,14 +539,25 @@ export class PredictionTracker extends BaseStore {
       FROM predictions
       ${whereClause}
     `, params);
-    
+
+    if (!row) {
+      return {
+        total: 0,
+        verified: 0,
+        falsified: 0,
+        partiallyVerified: 0,
+        pending: 0,
+        averageAccuracy: 0,
+      };
+    }
+
     return {
-      total: parseInt(row.total),
-      verified: parseInt(row.verified),
-      falsified: parseInt(row.falsified),
-      partiallyVerified: parseInt(row.partially_verified),
-      pending: parseInt(row.pending),
-      averageAccuracy: parseFloat(row.avg_accuracy) || 0
+      total: parseInt(row.total, 10) || 0,
+      verified: parseInt(row.verified, 10) || 0,
+      falsified: parseInt(row.falsified, 10) || 0,
+      partiallyVerified: parseInt(row.partially_verified, 10) || 0,
+      pending: parseInt(row.pending, 10) || 0,
+      averageAccuracy: row.avg_accuracy !== null ? parseFloat(row.avg_accuracy) || 0 : 0,
     };
   }
 }
@@ -547,10 +588,10 @@ export class SourceStore extends BaseStore {
       source.fetchFrequencyHours || 24,
       source.isActive ?? true
     ]);
-    
+
     return row!.id;
   }
-  
+
   async getActive(): Promise<Source[]> {
     return this.query<Source>(`
       SELECT * FROM sources
@@ -558,7 +599,7 @@ export class SourceStore extends BaseStore {
       ORDER BY type, identifier
     `);
   }
-  
+
   async getByType(type: string): Promise<Source[]> {
     return this.query<Source>(`
       SELECT * FROM sources
@@ -566,21 +607,21 @@ export class SourceStore extends BaseStore {
       ORDER BY identifier
     `, [type]);
   }
-  
+
   async markFetched(id: number): Promise<void> {
     await this.execute(`
       UPDATE sources SET last_fetched = NOW()
       WHERE id = $1
     `, [id]);
   }
-  
+
   async getDueForFetch(): Promise<Source[]> {
     return this.query<Source>(`
       SELECT * FROM sources
       WHERE is_active = true
         AND (
           last_fetched IS NULL
-          OR last_fetched < NOW() - (fetch_frequency_hours || ' hours')::interval
+          OR last_fetched < NOW() - make_interval(hours => COALESCE(fetch_frequency_hours, 24))
         )
       ORDER BY last_fetched ASC NULLS FIRST
     `);
@@ -604,123 +645,123 @@ export async function initializeDatabase(
   const pool = new Pool({ connectionString });
 
   try {
-  // Create extensions
-  await pool.query(`CREATE EXTENSION IF NOT EXISTS vector`);
+    // Create extensions
+    await pool.query(`CREATE EXTENSION IF NOT EXISTS vector`);
 
-  // Create tables
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS sources (
-      id SERIAL PRIMARY KEY,
-      type VARCHAR(50) NOT NULL,
-      identifier VARCHAR(255) NOT NULL,
-      author_name VARCHAR(255),
-      category VARCHAR(100),
-      tags TEXT[],
-      last_fetched TIMESTAMPTZ,
-      fetch_frequency_hours INT DEFAULT 24,
-      is_active BOOLEAN DEFAULT true,
-      created_at TIMESTAMPTZ DEFAULT NOW(),
-      UNIQUE(type, identifier)
-    );
-    
-    CREATE TABLE IF NOT EXISTS content (
-      id SERIAL PRIMARY KEY,
-      source_id INT REFERENCES sources(id),
-      external_id VARCHAR(255) NOT NULL,
-      url TEXT,
-      title TEXT,
-      content_text TEXT,
-      content_html TEXT,
-      content_type VARCHAR(50),
-      author VARCHAR(255),
-      published_at TIMESTAMPTZ,
-      fetched_at TIMESTAMPTZ DEFAULT NOW(),
-      processed_at TIMESTAMPTZ,  -- Track when content was processed
-      word_count INT,
-      metadata JSONB,
-      UNIQUE(source_id, external_id)
-    );
-    
-    CREATE TABLE IF NOT EXISTS extracted_claims (
-      id VARCHAR(100) PRIMARY KEY,
-      content_id INT REFERENCES content(id),
-      claim_text TEXT NOT NULL,
-      claim_type VARCHAR(50),
-      topic VARCHAR(100),
-      stance VARCHAR(20),
-      bullishness FLOAT,
-      confidence FLOAT,
-      timeframe VARCHAR(50),
-      target_entity VARCHAR(255),
-      evidence_provided VARCHAR(50),
-      quoteworthiness FLOAT,
-      related_to TEXT[],
-      original_quote TEXT,
-      author VARCHAR(255),
-      author_category VARCHAR(50),
-      source_url TEXT,
-      extracted_at TIMESTAMPTZ DEFAULT NOW(),
-      metadata JSONB
-    );
-    
-    CREATE TABLE IF NOT EXISTS content_embeddings (
-      id SERIAL PRIMARY KEY,
-      content_id VARCHAR(100) NOT NULL,  -- stores the extracted_claims.id this embedding belongs to
-      chunk_index INT DEFAULT 0,
-      chunk_text TEXT,
-      embedding vector(${dim}),  -- sized to the configured embedding provider
-      UNIQUE(content_id, chunk_index)
-    );
-    
-    CREATE TABLE IF NOT EXISTS synthesis_results (
-      id SERIAL PRIMARY KEY,
-      generated_at TIMESTAMPTZ NOT NULL,
-      lookback_days INT,
-      syntheses JSONB,
-      hype_assessment JSONB,
-      digest JSONB
-    );
-    
-    CREATE TABLE IF NOT EXISTS predictions (
-      id VARCHAR(100) PRIMARY KEY,
-      claim_id VARCHAR(100) REFERENCES extracted_claims(id),
-      text TEXT NOT NULL,
-      author VARCHAR(255),
-      confidence FLOAT,
-      timeframe VARCHAR(50),
-      topic VARCHAR(100),
-      made_at TIMESTAMPTZ NOT NULL,
-      verified_at TIMESTAMPTZ,
-      status VARCHAR(50),
-      accuracy_score FLOAT,
-      evidence TEXT
-    );
-    
-    -- Indexes
-    CREATE INDEX IF NOT EXISTS idx_content_published ON content(published_at);
-    CREATE INDEX IF NOT EXISTS idx_content_source ON content(source_id, published_at);
-    CREATE INDEX IF NOT EXISTS idx_claims_topic ON extracted_claims(topic);
-    CREATE INDEX IF NOT EXISTS idx_claims_type ON extracted_claims(claim_type);
-    CREATE INDEX IF NOT EXISTS idx_claims_author_cat ON extracted_claims(author_category);
-    CREATE INDEX IF NOT EXISTS idx_claims_extracted ON extracted_claims(extracted_at);
-    CREATE INDEX IF NOT EXISTS idx_predictions_status ON predictions(status);
-    CREATE INDEX IF NOT EXISTS idx_predictions_author ON predictions(author);
-  `);
-
-  // ivfflat supports up to 2000 dimensions. For larger embeddings (e.g.
-  // OpenAI text-embedding-3-large at 3072) skip the ANN index; queries still
-  // work via exact search.
-  if (dim <= 2000) {
+    // Create tables
     await pool.query(`
-      CREATE INDEX IF NOT EXISTS idx_embeddings_vector
-        ON content_embeddings USING ivfflat (embedding vector_cosine_ops)
+      CREATE TABLE IF NOT EXISTS sources (
+        id SERIAL PRIMARY KEY,
+        type VARCHAR(50) NOT NULL,
+        identifier VARCHAR(255) NOT NULL,
+        author_name VARCHAR(255),
+        category VARCHAR(100),
+        tags TEXT[],
+        last_fetched TIMESTAMPTZ,
+        fetch_frequency_hours INT DEFAULT 24,
+        is_active BOOLEAN DEFAULT true,
+        created_at TIMESTAMPTZ DEFAULT NOW(),
+        UNIQUE(type, identifier)
+      );
+      
+      CREATE TABLE IF NOT EXISTS content (
+        id SERIAL PRIMARY KEY,
+        source_id INT REFERENCES sources(id),
+        external_id VARCHAR(255) NOT NULL,
+        url TEXT,
+        title TEXT,
+        content_text TEXT,
+        content_html TEXT,
+        content_type VARCHAR(50),
+        author VARCHAR(255),
+        published_at TIMESTAMPTZ,
+        fetched_at TIMESTAMPTZ DEFAULT NOW(),
+        processed_at TIMESTAMPTZ,  -- Track when content was processed
+        word_count INT,
+        metadata JSONB,
+        UNIQUE(source_id, external_id)
+      );
+      
+      CREATE TABLE IF NOT EXISTS extracted_claims (
+        id VARCHAR(100) PRIMARY KEY,
+        content_id INT REFERENCES content(id),
+        claim_text TEXT NOT NULL,
+        claim_type VARCHAR(50),
+        topic VARCHAR(100),
+        stance VARCHAR(20),
+        bullishness FLOAT,
+        confidence FLOAT,
+        timeframe VARCHAR(50),
+        target_entity VARCHAR(255),
+        evidence_provided VARCHAR(50),
+        quoteworthiness FLOAT,
+        related_to TEXT[],
+        original_quote TEXT,
+        author VARCHAR(255),
+        author_category VARCHAR(50),
+        source_url TEXT,
+        extracted_at TIMESTAMPTZ DEFAULT NOW(),
+        metadata JSONB
+      );
+      
+      CREATE TABLE IF NOT EXISTS content_embeddings (
+        id SERIAL PRIMARY KEY,
+        content_id VARCHAR(100) NOT NULL,  -- stores the extracted_claims.id this embedding belongs to
+        chunk_index INT DEFAULT 0,
+        chunk_text TEXT,
+        embedding vector(${dim}),  -- sized to the configured embedding provider
+        UNIQUE(content_id, chunk_index)
+      );
+      
+      CREATE TABLE IF NOT EXISTS synthesis_results (
+        id SERIAL PRIMARY KEY,
+        generated_at TIMESTAMPTZ NOT NULL,
+        lookback_days INT,
+        syntheses JSONB,
+        hype_assessment JSONB,
+        digest JSONB
+      );
+      
+      CREATE TABLE IF NOT EXISTS predictions (
+        id VARCHAR(100) PRIMARY KEY,
+        claim_id VARCHAR(100) REFERENCES extracted_claims(id),
+        text TEXT NOT NULL,
+        author VARCHAR(255),
+        confidence FLOAT,
+        timeframe VARCHAR(50),
+        topic VARCHAR(100),
+        made_at TIMESTAMPTZ NOT NULL,
+        verified_at TIMESTAMPTZ,
+        status VARCHAR(50),
+        accuracy_score FLOAT,
+        evidence TEXT
+      );
+      
+      -- Indexes
+      CREATE INDEX IF NOT EXISTS idx_content_published ON content(published_at);
+      CREATE INDEX IF NOT EXISTS idx_content_source ON content(source_id, published_at);
+      CREATE INDEX IF NOT EXISTS idx_claims_topic ON extracted_claims(topic);
+      CREATE INDEX IF NOT EXISTS idx_claims_type ON extracted_claims(claim_type);
+      CREATE INDEX IF NOT EXISTS idx_claims_author_cat ON extracted_claims(author_category);
+      CREATE INDEX IF NOT EXISTS idx_claims_extracted ON extracted_claims(extracted_at);
+      CREATE INDEX IF NOT EXISTS idx_predictions_status ON predictions(status);
+      CREATE INDEX IF NOT EXISTS idx_predictions_author ON predictions(author);
     `);
-  } else {
-    console.warn(
-      `Embedding dimension ${dim} exceeds ivfflat's 2000-dim limit; ` +
-      `skipping ANN index (exact search will be used).`
-    );
-  }
+
+    // ivfflat supports up to 2000 dimensions. For larger embeddings (e.g.
+    // OpenAI text-embedding-3-large at 3072) skip the ANN index; queries still
+    // work via exact search.
+    if (dim <= 2000) {
+      await pool.query(`
+        CREATE INDEX IF NOT EXISTS idx_embeddings_vector
+          ON content_embeddings USING ivfflat (embedding vector_cosine_ops)
+      `);
+    } else {
+      console.warn(
+        `Embedding dimension ${dim} exceeds ivfflat's 2000-dim limit; ` +
+        `skipping ANN index (exact search will be used).`
+      );
+    }
   } finally {
     await pool.end();
   }
