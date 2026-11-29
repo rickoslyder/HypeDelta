@@ -6,14 +6,44 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { promisify } from 'node:util';
 
 const mockFetch = vi.fn();
 global.fetch = mockFetch;
 
-const mockExecFileSync = vi.fn((..._args: unknown[]) => '');
-vi.mock('node:child_process', () => ({
-  execFileSync: (...args: unknown[]) => mockExecFileSync(...args),
-}));
+const mockExecFile = vi.fn(
+  (
+    _file: string,
+    _args: readonly string[],
+    _options: unknown,
+    callback: (err: Error | null, stdout: string, stderr: string) => void
+  ) => {
+    callback(null, '', '');
+  }
+);
+vi.mock('node:child_process', () => {
+  const execFileFn = (
+    file: string,
+    args: readonly string[],
+    options: unknown,
+    callback: (err: Error | null, stdout: string, stderr: string) => void
+  ) => mockExecFile(file, args, options, callback);
+
+  // Match Node's built-in `child_process.execFile[util.promisify.custom]` which resolves `{ stdout, stderr }`
+  (execFileFn as unknown as Record<symbol, unknown>)[promisify.custom] = (
+    file: string,
+    args: readonly string[],
+    options: unknown
+  ) =>
+    new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
+      mockExecFile(file, args, options, (err, stdout, stderr) => {
+        if (err) reject(err);
+        else resolve({ stdout, stderr });
+      });
+    });
+
+  return { execFile: execFileFn };
+});
 
 vi.mock('rss-parser', () => {
   const mockFeed = {
@@ -127,18 +157,49 @@ describe('AIIntelFetcher', () => {
       await expect(fetcher.fetchYouTube('UC123; rm -rf /')).rejects.toThrow(
         'Invalid YouTube channel ID'
       );
-      expect(mockExecFileSync).not.toHaveBeenCalled();
+      expect(mockExecFile).not.toHaveBeenCalled();
     });
 
-    it('invokes yt-dlp via execFileSync argument array for valid channel IDs', async () => {
-      mockExecFileSync.mockReturnValueOnce('');
+    it('invokes yt-dlp asynchronously via execFile and uses isolated mkdtemp directory for transcripts', async () => {
+      const observedOutputTemplates: string[] = [];
+      mockExecFile
+        .mockImplementationOnce((_file, _args, _opts, cb) => {
+          cb(
+            null,
+            JSON.stringify({
+              id: 'vid_abc123',
+              title: 'Test Video',
+              description: 'Fallback description',
+              uploader: 'Channel Author',
+              timestamp: 1700000000,
+              duration: 120,
+            }),
+            ''
+          );
+        })
+        .mockImplementationOnce((_file, args, _opts, cb) => {
+          const outIdx = args.indexOf('-o');
+          if (outIdx >= 0) {
+            observedOutputTemplates.push(String(args[outIdx + 1]));
+          }
+          cb(null, '', '');
+        });
+
       const result = await fetcher.fetchYouTube('UC_validChannel_123', 'Channel Author');
-      expect(result).toEqual([]);
-      expect(mockExecFileSync).toHaveBeenCalledWith(
+      expect(result).toHaveLength(1);
+      expect(result[0].id).toBe('vid_abc123');
+      expect(mockExecFile).toHaveBeenNthCalledWith(
+        1,
         'yt-dlp',
         expect.arrayContaining(['https://www.youtube.com/channel/UC_validChannel_123/videos']),
-        expect.any(Object)
+        expect.any(Object),
+        expect.any(Function)
       );
+      // Transcript output template must use an isolated mkdtemp subdir, NEVER shared `/tmp/%(id)s`
+      expect(observedOutputTemplates).toHaveLength(1);
+      expect(observedOutputTemplates[0]).not.toBe('/tmp/%(id)s');
+      expect(observedOutputTemplates[0]).toContain('hypedelta-yt-');
+      expect(observedOutputTemplates[0]).toMatch(/%\(id\)s$/);
     });
   });
 
@@ -167,7 +228,10 @@ describe('AIIntelFetcher', () => {
 
       const result = await fetcher.fetchLessWrong('AI');
 
-      expect(mockFetch).toHaveBeenCalled();
+      expect(mockFetch).toHaveBeenCalledWith(
+        'https://www.lesswrong.com/graphql',
+        expect.objectContaining({ signal: expect.any(AbortSignal) })
+      );
       expect(result).toHaveLength(1);
     });
 
@@ -204,7 +268,10 @@ describe('AIIntelFetcher', () => {
 
       const result = await fetcher.fetchArxiv('cs.AI');
 
-      expect(mockFetch).toHaveBeenCalledWith(expect.stringContaining('export.arxiv.org'));
+      expect(mockFetch).toHaveBeenCalledWith(
+        expect.stringContaining('https://export.arxiv.org/api/query'),
+        expect.objectContaining({ signal: expect.any(AbortSignal) })
+      );
       expect(result.length).toBeGreaterThan(0);
 
       mockFetch.mockResolvedValueOnce({ ok: false, status: 503 });
@@ -240,7 +307,10 @@ describe('AIIntelFetcher', () => {
       });
 
       const result = await fetcher.fetchBluesky('testuser.bsky.social', 'Test User');
-      expect(mockFetch).toHaveBeenCalledWith(expect.stringContaining('bsky.app'));
+      expect(mockFetch).toHaveBeenCalledWith(
+        expect.stringContaining('bsky.app'),
+        expect.objectContaining({ signal: expect.any(AbortSignal) })
+      );
       expect(result).toHaveLength(1);
 
       mockFetch.mockResolvedValueOnce({ ok: true, json: async () => ({}) });

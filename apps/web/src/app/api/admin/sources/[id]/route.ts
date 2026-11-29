@@ -2,10 +2,12 @@ import { NextRequest, NextResponse } from "next/server";
 import { isAuthenticatedRequest } from "@/lib/auth";
 import { updateSource, deleteSourceIfUnused, type SourceUpdatePatch } from "@/lib/db";
 
+const PG_INT4_MAX = 2_147_483_647;
+
 function parseSourceId(raw: string): number | null {
   if (!/^\d+$/.test(raw)) return null;
   const parsed = Number.parseInt(raw, 10);
-  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+  return Number.isSafeInteger(parsed) && parsed > 0 && parsed <= PG_INT4_MAX ? parsed : null;
 }
 
 // PATCH /api/admin/sources/[id] - Update source (via single DB owner)

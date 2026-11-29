@@ -40,13 +40,13 @@ def allPredictionStates : List PredictionState := [.unreviewed, .tooEarly, .veri
 def allPredictionEvents : List PredictionEvent := [.markVerified, .markFalsified, .markPartial, .markTooEarly, .markUnfalsifiable, .markAmbiguous, .reopen]
 
 def isResolvedState : PredictionState -> Bool
+  | .unreviewed => false
+  | .tooEarly => false
   | .verified => true
   | .falsified => true
   | .partiallyVerified => true
   | .unfalsifiable => true
   | .ambiguous => true
-  | .unreviewed => false
-  | .tooEarly => false
 
 def predictionTransitionTable : List PredictionTransitionRule := [
   { fromState := .unreviewed, event := .markVerified, allowed := true, nextState := .verified, resolved := true },

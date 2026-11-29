@@ -192,7 +192,34 @@ describe('AIIntelOrchestrator', () => {
       expect(statements).toContain('BEGIN');
       expect(statements).toContain('ROLLBACK');
       expect(statements).not.toContain('COMMIT');
-      expect(client.release).toHaveBeenCalled();
+      expect(client.release).toHaveBeenCalledWith(undefined);
+    });
+
+    it('preserves original write error and destroys PG client when ROLLBACK also fails', async () => {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const pool = (orchestrator.contentStore as any).pool;
+      const originalErr = new Error('primary write failure');
+      const rollbackErr = new Error('connection terminated during rollback');
+      const client = {
+        query: vi.fn().mockImplementation((sql: string) => {
+          if (sql.includes('INSERT INTO content')) {
+            return Promise.reject(originalErr);
+          }
+          if (sql === 'ROLLBACK') {
+            return Promise.reject(rollbackErr);
+          }
+          return Promise.resolve({ rows: [] });
+        }),
+        release: vi.fn(),
+      };
+      pool.connect.mockResolvedValueOnce(client);
+
+      // Must surface originalErr rather than masking it with rollbackErr!
+      await expect(orchestrator.processBatch(sampleContent())).rejects.toThrow('primary write failure');
+
+      // Must pass rollbackErr to client.release(...) so pg destroys the poisoned connection
+      expect(client.release).toHaveBeenCalledWith(rollbackErr);
+      errorSpy.mockRestore();
     });
   });
 

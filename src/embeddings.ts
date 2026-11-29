@@ -9,6 +9,8 @@
 
 import { safeCosineSimilarity, normalizeChunkOptions } from './core/pipeline-core';
 
+const FETCH_TIMEOUT_MS = 30_000;
+
 // ============================================================================
 // TYPES
 // ============================================================================
@@ -131,7 +133,8 @@ class OllamaEmbeddings implements EmbeddingProvider {
       body: JSON.stringify({
         model: this.model,
         prompt: text
-      })
+      }),
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
 
     if (!response.ok) {
@@ -195,7 +198,8 @@ class OpenAIEmbeddings implements EmbeddingProvider {
       body: JSON.stringify({
         model: this.model,
         input: texts
-      })
+      }),
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
 
     if (!response.ok) {
@@ -243,7 +247,8 @@ class VoyageEmbeddings implements EmbeddingProvider {
         model: this.model,
         input: texts,
         input_type: 'document'
-      })
+      }),
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
 
     if (!response.ok) {

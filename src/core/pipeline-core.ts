@@ -338,7 +338,8 @@ export function computeNextWeeklyRun(
   targetDayOfWeek = 0, // 0 = Sunday
   targetHour = 9
 ): NextScheduledRun {
-  const safeDay = ((Math.floor(targetDayOfWeek) % 7) + 7) % 7;
+  const finiteDay = Number.isFinite(targetDayOfWeek) ? Math.floor(targetDayOfWeek) : 0;
+  const safeDay = ((finiteDay % 7) + 7) % 7;
   const safeHour = clampInt(targetHour, 9, 0, 23);
 
   const daysAhead = (safeDay - now.getDay() + 7) % 7;

@@ -24,6 +24,7 @@ function LoginForm() {
       : null;
   const [state, dispatch] = useReducer(loginReducer, initialError, createInitialLoginState);
   const controllerRef = useRef<AbortController | null>(null);
+  const inFlightRef = useRef(false);
   const mountedRef = useRef(true);
   const nextRequestIdRef = useRef(1);
 
@@ -31,13 +32,15 @@ function LoginForm() {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      inFlightRef.current = false;
       controllerRef.current?.abort();
     };
   }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (state.status === "submitting" || state.status === "redirecting") return;
+    if (inFlightRef.current || state.status === "submitting" || state.status === "redirecting") return;
+    inFlightRef.current = true;
 
     const requestId = nextRequestIdRef.current++;
     dispatch({ type: "SUBMIT_START", requestId });
@@ -75,6 +78,8 @@ function LoginForm() {
       } else {
         dispatch({ type: "SUBMIT_ERROR", requestId, error: "An error occurred" });
       }
+    } finally {
+      inFlightRef.current = false;
     }
   };
 

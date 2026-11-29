@@ -345,27 +345,41 @@ export type DeleteSourceResult = "deleted" | "has_content" | "not_found";
  * Eliminates the check-then-delete TOCTOU race.
  */
 export async function deleteSourceIfUnused(sourceId: number): Promise<DeleteSourceResult> {
-  const row = await queryOne<{ existed: boolean; has_content: boolean; deleted: boolean }>(
-    `WITH target AS (
-       SELECT id, EXISTS(SELECT 1 FROM content WHERE source_id = $1) AS has_content
-       FROM sources
-       WHERE id = $1
-     ),
-     deleted_rows AS (
-       DELETE FROM sources
-       WHERE id IN (SELECT id FROM target WHERE NOT has_content)
-       RETURNING id
-     )
-     SELECT
-       EXISTS(SELECT 1 FROM target) AS existed,
-       COALESCE((SELECT has_content FROM target), false) AS has_content,
-       EXISTS(SELECT 1 FROM deleted_rows) AS deleted`,
-    [sourceId]
-  );
+  try {
+    const row = await queryOne<{ existed: boolean; has_content: boolean; deleted: boolean }>(
+      `WITH target AS (
+         SELECT id, EXISTS(SELECT 1 FROM content WHERE source_id = $1) AS has_content
+         FROM sources
+         WHERE id = $1
+       ),
+       deleted_rows AS (
+         DELETE FROM sources
+         WHERE id IN (SELECT id FROM target WHERE NOT has_content)
+         RETURNING id
+       )
+       SELECT
+         EXISTS(SELECT 1 FROM target) AS existed,
+         COALESCE((SELECT has_content FROM target), false) AS has_content,
+         EXISTS(SELECT 1 FROM deleted_rows) AS deleted`,
+      [sourceId]
+    );
 
-  if (!row || !row.existed) return "not_found";
-  if (row.has_content && !row.deleted) return "has_content";
-  return "deleted";
+    if (!row || !row.existed) return "not_found";
+    if (row.has_content && !row.deleted) return "has_content";
+    return "deleted";
+  } catch (error) {
+    // Under READ COMMITTED, a concurrent content INSERT can race between the CTE
+    // snapshot and DELETE's FK trigger check, raising SQLSTATE 23503.
+    if (
+      typeof error === "object" &&
+      error !== null &&
+      "code" in error &&
+      (error as { code?: unknown }).code === "23503"
+    ) {
+      return "has_content";
+    }
+    throw error;
+  }
 }
 
 // ============================================================================

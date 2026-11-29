@@ -18,8 +18,13 @@ import {
   PREDICTION_TRANSITION_TABLE,
   OPERATION_IDS,
   OPERATION_CONFLICT_TABLE,
+  OPERATION_SLOT_STATES,
+  OPERATION_SLOT_EVENTS,
+  OPERATION_SLOT_TRANSITIONS,
   OperationCoordinator,
   operationsConflict,
+  transitionOperationSlot,
+  canTransitionOperationSlot,
   classifyAuthorBucket,
   classifySentiment,
   safeBullishness,
@@ -225,6 +230,35 @@ describe('OperationCoordinator mutual exclusion & generation fencing (property c
     }
   });
 
+  it('drives OperationCoordinator slot transitions directly from OPERATION_SLOT_TRANSITIONS', () => {
+    expect(OPERATION_SLOT_TRANSITIONS).toHaveLength(
+      OPERATION_SLOT_STATES.length * OPERATION_SLOT_EVENTS.length
+    );
+
+    for (const rule of OPERATION_SLOT_TRANSITIONS) {
+      expect(transitionOperationSlot(rule.from, rule.event)).toEqual(rule);
+      expect(canTransitionOperationSlot(rule.from, rule.event)).toBe(rule.allowed);
+    }
+
+    const coord = new OperationCoordinator();
+    expect(coord.markTerminating('fetch', 1)).toBe(false); // idle + timeout disallowed
+    expect(coord.release('fetch', 1)).toBe(false); // idle + release disallowed
+
+    const acq = coord.tryAcquire('fetch', 100);
+    expect(acq.acquired).toBe(true);
+    if (!acq.acquired) return;
+    expect(coord.getLease('fetch')?.state).toBe('running');
+    expect(coord.markTerminating('fetch', acq.lease.token)).toBe(true);
+    expect(coord.getLease('fetch')?.state).toBe('terminating');
+    // Second timeout while already terminating is disallowed
+    expect(coord.markTerminating('fetch', acq.lease.token)).toBe(false);
+    // Re-acquiring while terminating is disallowed
+    expect(coord.tryAcquire('fetch', 200).acquired).toBe(false);
+    // Release transitions terminating -> idle
+    expect(coord.release('fetch', acq.lease.token)).toBe(true);
+    expect(coord.isRunning('fetch')).toBe(false);
+  });
+
   it('property: 2,000 random acquire/timeout/stale-release interleavings never violate mutual exclusion', () => {
     const rng = mulberry32(1337);
     const coord = new OperationCoordinator();
@@ -292,6 +326,17 @@ describe('Scheduler weekly timing & clock skew invariants', () => {
         expect(res.nextRunAt.getHours()).toBe(9);
       }
     }
+  });
+
+  it('handles non-finite or out-of-range targetDayOfWeek safely in computeNextWeeklyRun', () => {
+    const wed = new Date(2026, 10, 25, 12, 0, 0, 0);
+    for (const badDay of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -1, 14]) {
+      const res = computeNextWeeklyRun(wed, badDay, 9);
+      expect(Number.isFinite(res.delayMs)).toBe(true);
+      expect(res.delayMs).toBeGreaterThan(0);
+      expect(Number.isNaN(res.nextRunAt.getTime())).toBe(false);
+    }
+    expect(computeNextWeeklyRun(wed, Number.NaN, 9).nextRunAt.getDay()).toBe(0);
   });
 
   it('handles future clock skew in formatRelativeTime safely', () => {

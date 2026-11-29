@@ -3,14 +3,19 @@
  *
  * Hardened with:
  * - Atomic synchronous `OperationCoordinator` locking (eliminates TOCTOU)
- * - Generation-fenced release (stale close from a timed-out child can never
- *   clobber a newer operation's lock)
- * - `terminating` state + SIGTERM -> SIGKILL escalation (eliminates zombie overlap)
- * - End-to-end `pipeline` lease held across fetch -> process -> synthesize
+ * - Direct local `tsx` spawning with detached POSIX process groups (no `npx` wrapper,
+ *   no orphaned grandchild processes)
+ * - `terminating` state + process-group `SIGTERM` -> `SIGKILL` escalation
+ *   (`process.kill(-pid, signal)` with `child.kill` fallback)
+ * - Close-gated generation-fenced release: lease is released ONLY after child `"close"`
+ *   exit (never pre-exit on killTimer), keeping runtime aligned with `OperationLease.tla`
+ * - End-to-end `pipeline` lease held across fetch -> process -> synthesize with stage
+ *   `onTimeout` propagating `markTerminating("pipeline", token)`
  * - Bounded stdout/stderr capture (1 MiB cap per stream)
  */
 
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
+import { existsSync } from "node:fs";
 import path from "node:path";
 import {
   OperationCoordinator,
@@ -63,6 +68,31 @@ function appendBounded(current: string, chunk: string): string {
   return `${current}${chunk.slice(0, remaining)}\n...[output truncated]`;
 }
 
+function resolveTsxCommand(projectRoot: string): string {
+  const binName = process.platform === "win32" ? "tsx.cmd" : "tsx";
+  const localBin = path.join(projectRoot, "node_modules", ".bin", binName);
+  if (existsSync(localBin)) {
+    return localBin;
+  }
+  return binName;
+}
+
+function signalProcessTree(child: ChildProcess, signal: NodeJS.Signals): void {
+  if (process.platform !== "win32" && typeof child.pid === "number" && child.pid > 0) {
+    try {
+      process.kill(-child.pid, signal);
+      return;
+    } catch {
+      // Process group may not exist (e.g. already exited or non-detached test double); fall back
+    }
+  }
+  try {
+    child.kill(signal);
+  } catch {
+    // Process may already have exited
+  }
+}
+
 /**
  * Execute a CLI command under generation-fenced coordination.
  */
@@ -74,6 +104,7 @@ export async function runCliCommand(
     operationId?: OperationId;
     skipLock?: boolean;
     killGraceMs?: number;
+    onTimeout?: () => void;
     spawnFn?: SpawnFn;
     coordinator?: OperationCoordinator;
   } = {}
@@ -83,6 +114,7 @@ export async function runCliCommand(
     operationId,
     skipLock = false,
     killGraceMs = DEFAULT_KILL_GRACE_MS,
+    onTimeout,
     spawnFn = spawn,
     coordinator = operationCoordinator,
   } = options;
@@ -119,14 +151,16 @@ export async function runCliCommand(
     };
 
     const projectRoot = path.resolve(process.cwd(), "../..");
+    const tsxBin = resolveTsxCommand(projectRoot);
     const fullArgs = ["src/cli.ts", command, ...args];
 
-    console.log(`[CLI Runner] Executing: tsx ${fullArgs.join(" ")} in ${projectRoot}`);
+    console.log(`[CLI Runner] Executing: ${tsxBin} ${fullArgs.join(" ")} in ${projectRoot}`);
 
     let child: ChildProcess;
     try {
-      child = spawnFn("npx", ["tsx", ...fullArgs], {
+      child = spawnFn(tsxBin, fullArgs, {
         cwd: projectRoot,
+        detached: process.platform !== "win32",
         env: {
           ...process.env,
           NODE_ENV: "production",
@@ -147,6 +181,7 @@ export async function runCliCommand(
     let stdout = "";
     let stderr = "";
     let timedOut = false;
+    let sigkillEscalated = false;
 
     child.stdout?.on("data", (data: Buffer | string) => {
       stdout = appendBounded(stdout, data.toString());
@@ -159,45 +194,34 @@ export async function runCliCommand(
     const timeoutId = setTimeout(() => {
       timedOut = true;
       // Transition lease to `terminating` instead of deleting early; this keeps
-      // conflicting operations blocked until the child actually exits.
+      // conflicting operations blocked until the child actually exits (`close`).
       if (operationId && leaseToken !== null) {
         coordinator.markTerminating(operationId, leaseToken);
       }
+      onTimeout?.();
 
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // Process may already have exited
-      }
+      signalProcessTree(child, "SIGTERM");
 
       killTimer = setTimeout(() => {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // Ignore if already exited
-        }
-        // Fallback release only after SIGKILL escalation has fired
-        releaseLease();
-        finish({
-          success: false,
-          output: stdout,
-          error: `Operation timed out after ${timeout / 1000} seconds (killed)`,
-          exitCode: null,
-        });
+        sigkillEscalated = true;
+        // Escalate SIGKILL to the entire process group; lease stays held until OS `close`!
+        signalProcessTree(child, "SIGKILL");
       }, killGraceMs);
     }, timeout);
 
     child.on("close", (code) => {
       clearTimeout(timeoutId);
       if (killTimer) clearTimeout(killTimer);
-      // Generation-fenced release: safe even if a timeout fallback already released
+      // Close-gated generation-fenced release: ONLY release once OS process exit is confirmed.
       releaseLease();
 
       if (timedOut) {
         finish({
           success: false,
           output: stdout,
-          error: `Operation timed out after ${timeout / 1000} seconds`,
+          error: sigkillEscalated
+            ? `Operation timed out after ${timeout / 1000} seconds (killed)`
+            : `Operation timed out after ${timeout / 1000} seconds`,
           exitCode: code,
         });
         return;
@@ -226,12 +250,21 @@ export async function runCliCommand(
   });
 }
 
+export interface StageCliOptions {
+  skipLock?: boolean;
+  timeout?: number;
+  killGraceMs?: number;
+  onTimeout?: () => void;
+  spawnFn?: SpawnFn;
+  coordinator?: OperationCoordinator;
+}
+
 /**
  * Run the fetch command
  */
 export async function runFetch(
   days: number = 1,
-  opts: { skipLock?: boolean; spawnFn?: SpawnFn; coordinator?: OperationCoordinator } = {}
+  opts: StageCliOptions = {}
 ): Promise<CliResult> {
   const safeDays = clampInt(days, 1, 1, 30);
   return runCliCommand("fetch", ["--days", safeDays.toString()], {
@@ -246,7 +279,7 @@ export async function runFetch(
  */
 export async function runProcess(
   limit: number = 50,
-  opts: { skipLock?: boolean; spawnFn?: SpawnFn; coordinator?: OperationCoordinator } = {}
+  opts: StageCliOptions = {}
 ): Promise<CliResult> {
   const safeLimit = clampInt(limit, 50, 1, 500);
   return runCliCommand("process", ["--limit", safeLimit.toString()], {
@@ -261,7 +294,7 @@ export async function runProcess(
  */
 export async function runSynthesize(
   days: number = 7,
-  opts: { skipLock?: boolean; spawnFn?: SpawnFn; coordinator?: OperationCoordinator } = {}
+  opts: StageCliOptions = {}
 ): Promise<CliResult> {
   const safeDays = clampInt(days, 7, 1, 90);
   return runCliCommand("synthesize", ["--days", safeDays.toString()], {
@@ -274,11 +307,18 @@ export async function runSynthesize(
 /**
  * Run the full pipeline (fetch -> process -> synthesize) under ONE exclusive
  * `pipeline` lease held continuously across all three stages (zero lock gap).
+ * Stage timeouts propagate `markTerminating("pipeline", token)` and hold the
+ * lease until the timed-out stage child exits.
  */
 export async function runPipeline(
   days: number = 7,
   limit: number = 100,
-  opts: { spawnFn?: SpawnFn; coordinator?: OperationCoordinator } = {}
+  opts: {
+    spawnFn?: SpawnFn;
+    coordinator?: OperationCoordinator;
+    stageTimeoutMs?: number;
+    killGraceMs?: number;
+  } = {}
 ): Promise<PipelineRunResult> {
   const coordinator = opts.coordinator ?? operationCoordinator;
   const acquired = coordinator.tryAcquire("pipeline");
@@ -294,14 +334,20 @@ export async function runPipeline(
   const safeDays = clampInt(days, 7, 1, 30);
   const safeLimit = clampInt(limit, 100, 1, 500);
   const results: PipelineRunResult["results"] = {};
+  const sharedStageOpts: StageCliOptions = {
+    skipLock: true,
+    spawnFn: opts.spawnFn,
+    coordinator,
+    ...(opts.stageTimeoutMs !== undefined ? { timeout: opts.stageTimeoutMs } : {}),
+    ...(opts.killGraceMs !== undefined ? { killGraceMs: opts.killGraceMs } : {}),
+    onTimeout: () => {
+      coordinator.markTerminating("pipeline", acquired.lease.token);
+    },
+  };
 
   try {
     console.log("[Pipeline] Starting fetch...");
-    const fetchResult = await runFetch(safeDays, {
-      skipLock: true,
-      spawnFn: opts.spawnFn,
-      coordinator,
-    });
+    const fetchResult = await runFetch(safeDays, sharedStageOpts);
     results.fetch = {
       success: fetchResult.success,
       output: fetchResult.output,
@@ -317,11 +363,7 @@ export async function runPipeline(
     }
 
     console.log("[Pipeline] Starting process...");
-    const processResult = await runProcess(safeLimit, {
-      skipLock: true,
-      spawnFn: opts.spawnFn,
-      coordinator,
-    });
+    const processResult = await runProcess(safeLimit, sharedStageOpts);
     results.process = {
       success: processResult.success,
       output: processResult.output,
@@ -337,11 +379,7 @@ export async function runPipeline(
     }
 
     console.log("[Pipeline] Starting synthesize...");
-    const synthesizeResult = await runSynthesize(safeDays, {
-      skipLock: true,
-      spawnFn: opts.spawnFn,
-      coordinator,
-    });
+    const synthesizeResult = await runSynthesize(safeDays, sharedStageOpts);
     results.synthesize = {
       success: synthesizeResult.success,
       output: synthesizeResult.output,

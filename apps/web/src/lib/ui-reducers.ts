@@ -26,6 +26,9 @@ export function sanitizeRedirectPath(
   if (!trimmed.startsWith("/")) return fallback;
   if (trimmed.startsWith("//") || trimmed.startsWith("/\\")) return fallback;
   if (/[\x00-\x1f\x7f\\]/.test(trimmed)) return fallback;
+  // Reject self-redirects back to `/login` (e.g. `/login`, `/login/`, `/login?next=...`)
+  const pathname = trimmed.split(/[?#]/, 1)[0].toLowerCase();
+  if (pathname === "/login" || pathname.startsWith("/login/")) return fallback;
   return trimmed;
 }
 
@@ -160,6 +163,104 @@ export function createInitialOperationsState(): OperationsViewState {
     },
     serverActive: [],
     nextRequestId: 1,
+  };
+}
+
+export const SERVER_STATUS_POLL_INTERVAL_MS = 4000;
+
+export function shouldPollServerStatus(state: OperationsViewState): boolean {
+  return state.serverActive.length > 0;
+}
+
+export interface ServerStatusPoller {
+  probe(): Promise<boolean>;
+  setPolling(active: boolean): void;
+  dispose(): void;
+  isPolling(): boolean;
+}
+
+/**
+ * Pure/DI server-status probe & polling controller for `/admin/operations`.
+ *
+ * - Polls every `intervalMs` (default 4000ms) while `setPolling(true)` is active
+ *   (i.e. whenever `state.serverActive.length > 0`).
+ * - Aborts any stale in-flight probe when a newer probe starts, when polling
+ *   stops (`serverActive` empties), or on `dispose()` (component unmount).
+ */
+export function createServerStatusPoller(options: {
+  fetchStatus: (signal: AbortSignal) => Promise<ResponseLike>;
+  onSync: (activeOperations: OperationId[]) => void;
+  intervalMs?: number;
+}): ServerStatusPoller {
+  const intervalMs = options.intervalMs ?? SERVER_STATUS_POLL_INTERVAL_MS;
+  let timer: ReturnType<typeof setInterval> | null = null;
+  let inFlightController: AbortController | null = null;
+  let disposed = false;
+
+  const abortInFlight = () => {
+    if (inFlightController) {
+      inFlightController.abort();
+      inFlightController = null;
+    }
+  };
+
+  const probe = async (): Promise<boolean> => {
+    if (disposed) return false;
+
+    abortInFlight();
+    const controller = new AbortController();
+    inFlightController = controller;
+
+    try {
+      const response = await options.fetchStatus(controller.signal);
+      if (disposed || controller.signal.aborted) return false;
+
+      const parsed = await safeParseApiResponse<{ operations?: OperationId[] }>(response);
+      if (disposed || controller.signal.aborted) return false;
+
+      if (parsed.ok && Array.isArray(parsed.data.operations)) {
+        options.onSync(parsed.data.operations);
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    } finally {
+      if (inFlightController === controller) {
+        inFlightController = null;
+      }
+    }
+  };
+
+  const stopPolling = () => {
+    if (timer !== null) {
+      clearInterval(timer);
+      timer = null;
+    }
+    abortInFlight();
+  };
+
+  const setPolling = (active: boolean) => {
+    if (disposed || !active) {
+      stopPolling();
+      return;
+    }
+    if (timer !== null) return;
+    timer = setInterval(() => {
+      void probe();
+    }, intervalMs);
+  };
+
+  const dispose = () => {
+    disposed = true;
+    stopPolling();
+  };
+
+  return {
+    probe,
+    setPolling,
+    dispose,
+    isPolling: () => timer !== null,
   };
 }
 

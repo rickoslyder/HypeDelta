@@ -31,20 +31,37 @@ interface ClaimsPageProps {
 export default async function ClaimsPage({ searchParams }: ClaimsPageProps) {
   const params = await searchParams;
   const days = clampInt(params.days, 30, 1, 365);
-  const currentPage = clampInt(params.page, 1, 1, 10_000);
-  const offset = (currentPage - 1) * ITEMS_PER_PAGE;
+  const requestedPage = clampInt(params.page, 1, 1, 10_000);
+  const initialOffset = (requestedPage - 1) * ITEMS_PER_PAGE;
 
-  const { claims, total } = await getClaims({
+  let { claims, total } = await getClaims({
     topic: params.topic,
     author: params.author,
     claimType: params.type,
     search: params.q,
     days,
     limit: ITEMS_PER_PAGE,
-    offset,
+    offset: initialOffset,
   });
 
-  const totalPages = Math.ceil(total / ITEMS_PER_PAGE);
+  let totalPages = Math.ceil(total / ITEMS_PER_PAGE);
+  const currentPage = totalPages > 0 ? Math.min(requestedPage, totalPages) : 1;
+  const offset = (currentPage - 1) * ITEMS_PER_PAGE;
+
+  if (totalPages > 0 && currentPage !== requestedPage) {
+    const clamped = await getClaims({
+      topic: params.topic,
+      author: params.author,
+      claimType: params.type,
+      search: params.q,
+      days,
+      limit: ITEMS_PER_PAGE,
+      offset,
+    });
+    claims = clamped.claims;
+    total = clamped.total;
+    totalPages = Math.ceil(total / ITEMS_PER_PAGE);
+  }
 
   const uniqueTopics = [...new Set(claims.map((c) => c.topic))].filter(Boolean);
   const uniqueTypes = [...new Set(claims.map((c) => c.claim_type))].filter(Boolean);
@@ -168,7 +185,9 @@ export default async function ClaimsPage({ searchParams }: ClaimsPageProps) {
       <p className="text-sm text-muted-foreground mb-4">
         {total === 0
           ? "Showing 0 claims"
-          : `Showing ${showingStart}-${showingEnd} of ${total} claims`}
+          : claims.length === 0
+            ? `No claims on page ${currentPage} of ${Math.max(1, totalPages)} (${total} total)`
+            : `Showing ${showingStart}-${showingEnd} of ${total} claims`}
         {params.q && ` matching "${params.q}"`}
         {params.topic && ` in topic "${params.topic}"`}
         {params.type && ` of type "${params.type}"`}

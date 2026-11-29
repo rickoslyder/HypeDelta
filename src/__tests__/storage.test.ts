@@ -10,15 +10,25 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 // Mock pg module
 vi.mock('pg', () => {
   const mockQuery = vi.fn();
+  const mockConnect = vi.fn();
   const MockPool = vi.fn(() => ({
     query: mockQuery,
+    connect: mockConnect,
     end: vi.fn(),
   }));
   return { default: { Pool: MockPool }, Pool: MockPool };
 });
 
 import pg from 'pg';
-import { ContentStore, ClaimStore, SourceStore, SynthesisStore, PredictionTracker } from '../storage';
+import {
+  ContentStore,
+  ClaimStore,
+  SourceStore,
+  SynthesisStore,
+  PredictionTracker,
+  withAdvisoryLock,
+  PG_ADVISORY_LOCK_KEYS,
+} from '../storage';
 import type { Source, Content, EnrichedClaim } from '../storage';
 
 const mockPool = new pg.Pool({ connectionString: 'mock://test' });
@@ -282,16 +292,62 @@ describe('PredictionTracker', () => {
   });
 
   describe('updateStatus', () => {
-    it('should update prediction status', async () => {
-      mockQuery.mockResolvedValueOnce({ rows: [] });
+    it('updates a pending prediction via Lean-proved transitionPredictionState with CAS guard', async () => {
+      mockQuery
+        .mockResolvedValueOnce({ rows: [{ status: null }] })
+        .mockResolvedValueOnce({ rows: [{ id: 'pred_123' }] });
 
-      await tracker.updateStatus('pred_123', 'verified', 0.9, 'It happened');
+      const result = await tracker.updateStatus('pred_123', 'verified', 0.9, 'It happened');
 
-      // Parameter order: [id, status, accuracy_score, evidence]
-      expect(mockQuery).toHaveBeenCalledWith(
-        expect.stringContaining('UPDATE predictions'),
+      expect(result).toEqual({ fromState: 'unreviewed', nextState: 'verified' });
+      expect(mockQuery).toHaveBeenNthCalledWith(
+        1,
+        expect.stringContaining('SELECT status FROM predictions'),
+        ['pred_123']
+      );
+      expect(mockQuery).toHaveBeenNthCalledWith(
+        2,
+        expect.stringContaining("AND (status IS NULL OR status = 'too-early')"),
         ['pred_123', 'verified', 0.9, 'It happened']
       );
+    });
+
+    it('rejects silently overwriting a resolved verdict without allowReopen', async () => {
+      mockQuery.mockResolvedValueOnce({ rows: [{ status: 'verified' }] });
+
+      await expect(
+        tracker.updateStatus('pred_123', 'falsified', 0.0, 'Changed mind')
+      ).rejects.toThrow('Disallowed prediction transition');
+
+      // Must NOT execute UPDATE when transitionPredictionState rejects!
+      expect(mockQuery).toHaveBeenCalledTimes(1);
+    });
+
+    it('allows transitioning a resolved verdict when allowReopen is explicitly true', async () => {
+      mockQuery
+        .mockResolvedValueOnce({ rows: [{ status: 'verified' }] })
+        .mockResolvedValueOnce({ rows: [{ id: 'pred_123' }] });
+
+      const result = await tracker.updateStatus('pred_123', 'falsified', 0.0, 'Re-evaluated', {
+        allowReopen: true,
+      });
+
+      expect(result).toEqual({ fromState: 'verified', nextState: 'falsified' });
+      expect(mockQuery).toHaveBeenNthCalledWith(
+        2,
+        expect.stringContaining('AND status IS NOT DISTINCT FROM $5'),
+        ['pred_123', 'falsified', 0.0, 'Re-evaluated', 'verified']
+      );
+    });
+
+    it('throws on concurrent CAS race when UPDATE matches 0 rows', async () => {
+      mockQuery
+        .mockResolvedValueOnce({ rows: [{ status: 'too-early' }] })
+        .mockResolvedValueOnce({ rows: [] });
+
+      await expect(
+        tracker.updateStatus('pred_123', 'verified', 0.8, 'Concurrent winner')
+      ).rejects.toThrow('Concurrent modification');
     });
   });
 
@@ -324,5 +380,78 @@ describe('PredictionTracker', () => {
       // Implementation uses camelCase: averageAccuracy
       expect(stats.averageAccuracy).toBe(0.75);
     });
+  });
+});
+
+describe('withAdvisoryLock', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('acquires and unlocks a non-blocking session advisory lock on the same client', async () => {
+    const client = {
+      query: vi.fn()
+        .mockResolvedValueOnce({ rows: [{ acquired: true }] })
+        .mockResolvedValueOnce({ rows: [] }),
+      release: vi.fn(),
+    };
+    const pool = { connect: vi.fn().mockResolvedValue(client) } as unknown as InstanceType<typeof pg.Pool>;
+
+    const res = await withAdvisoryLock(pool, 'processSynthesize', async () => 'done');
+
+    expect(res).toEqual({ acquired: true, value: 'done' });
+    expect(client.query).toHaveBeenNthCalledWith(
+      1,
+      'SELECT pg_try_advisory_lock($1::bigint) AS acquired',
+      [PG_ADVISORY_LOCK_KEYS.processSynthesize]
+    );
+    expect(client.query).toHaveBeenNthCalledWith(
+      2,
+      'SELECT pg_advisory_unlock($1::bigint)',
+      [PG_ADVISORY_LOCK_KEYS.processSynthesize]
+    );
+    expect(client.release).toHaveBeenCalledWith(undefined);
+  });
+
+  it('skips fn and avoids unlock when non-blocking lock is already held', async () => {
+    const client = {
+      query: vi.fn().mockResolvedValueOnce({ rows: [{ acquired: false }] }),
+      release: vi.fn(),
+    };
+    const pool = { connect: vi.fn().mockResolvedValue(client) } as unknown as InstanceType<typeof pg.Pool>;
+    const fn = vi.fn();
+
+    const res = await withAdvisoryLock(pool, 'processSynthesize', fn);
+
+    expect(res).toEqual({ acquired: false });
+    expect(fn).not.toHaveBeenCalled();
+    expect(client.query).toHaveBeenCalledTimes(1);
+    expect(client.release).toHaveBeenCalledWith(undefined);
+  });
+
+  it('destroys client on unlock failure without masking original fn error', async () => {
+    const unlockErr = new Error('socket closed during unlock');
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const client = {
+      query: vi.fn()
+        .mockResolvedValueOnce({ rows: [] }) // pg_advisory_lock
+        .mockRejectedValueOnce(unlockErr),   // pg_advisory_unlock
+      release: vi.fn(),
+    };
+    const pool = { connect: vi.fn().mockResolvedValue(client) } as unknown as InstanceType<typeof pg.Pool>;
+
+    await expect(
+      withAdvisoryLock(
+        pool,
+        'processSynthesize',
+        async () => {
+          throw new Error('original task failure');
+        },
+        { wait: true }
+      )
+    ).rejects.toThrow('original task failure');
+
+    expect(client.release).toHaveBeenCalledWith(unlockErr);
+    errorSpy.mockRestore();
   });
 });

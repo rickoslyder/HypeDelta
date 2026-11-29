@@ -24,6 +24,7 @@ export function SourceToggle({ sourceId, isActive, identifier }: SourceTogglePro
   );
   const router = useRouter();
   const controllerRef = useRef<AbortController | null>(null);
+  const inFlightRef = useRef(false);
   const mountedRef = useRef(true);
   const nextRequestIdRef = useRef(1);
 
@@ -31,6 +32,7 @@ export function SourceToggle({ sourceId, isActive, identifier }: SourceTogglePro
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      inFlightRef.current = false;
       controllerRef.current?.abort();
     };
   }, []);
@@ -40,7 +42,8 @@ export function SourceToggle({ sourceId, isActive, identifier }: SourceTogglePro
   }, [isActive]);
 
   async function toggleActive() {
-    if (state.status === "saving") return;
+    if (inFlightRef.current || state.status === "saving") return;
+    inFlightRef.current = true;
 
     const targetActive = !state.active;
     const requestId = nextRequestIdRef.current++;
@@ -82,6 +85,8 @@ export function SourceToggle({ sourceId, isActive, identifier }: SourceTogglePro
           error: error instanceof Error ? error.message : "Failed to update source",
         });
       }
+    } finally {
+      inFlightRef.current = false;
     }
   }
 

@@ -142,3 +142,19 @@ theorem slot_safety_boundaries :
   decide
 
 end HypeDelta
+
+-- Axiom audit: every kernel-verified `decide` theorem must depend on zero custom/trust axioms
+#print axioms HypeDelta.prediction_table_cardinality
+#print axioms HypeDelta.prediction_table_total_and_unique
+#print axioms HypeDelta.prediction_disallowed_preserves_state
+#print axioms HypeDelta.resolved_verdicts_protected
+#print axioms HypeDelta.pending_states_accept_all_assessments
+#print axioms HypeDelta.reopen_resets_every_resolved_verdict
+#print axioms HypeDelta.prediction_resolved_flag_consistent
+#print axioms HypeDelta.operation_conflict_table_total
+#print axioms HypeDelta.operation_conflicts_reflexive
+#print axioms HypeDelta.operation_conflicts_symmetric
+#print axioms HypeDelta.pipeline_conflicts_with_all_operations
+#print axioms HypeDelta.concurrent_operations_sound
+#print axioms HypeDelta.slot_table_total_and_timeout_retains_lock
+#print axioms HypeDelta.slot_safety_boundaries

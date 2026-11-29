@@ -7,12 +7,16 @@
 
 import Parser from 'rss-parser';
 import { JSDOM } from 'jsdom';
-import { execFileSync } from 'node:child_process';
-import { readFile, rm } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import type { RawContent, SourceType, Source, ContentCategory } from './types';
 import { ContentStore, SourceStore, createDatabasePool, type PoolType } from './storage';
 import sourcesData from '../data/sources.json';
+
+const execFileAsync = promisify(execFile);
 
 // ============================================================================
 // CONFIGURATION & VALIDATION
@@ -20,6 +24,7 @@ import sourcesData from '../data/sources.json';
 
 const TWITTER_API_BASE_URL = 'https://api.twitterapi.io';
 const TWITTER_RATE_LIMIT_MS = 50; // Paid tier (>=50k credits): 20 QPS
+const FETCH_TIMEOUT_MS = 30_000;
 const SAFE_YOUTUBE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
 // Serialized Twitter rate-limit reservation queue to prevent concurrent bursts
@@ -92,6 +97,7 @@ export class AIIntelFetcher {
     this.sourceStore = new SourceStore(this.pool);
     this.rateLimitDelayMs = config.rateLimitDelayMs ?? 1000;
     this.rssParser = new Parser({
+      timeout: FETCH_TIMEOUT_MS,
       customFields: {
         item: [
           ['dc:creator', 'creator'],
@@ -243,6 +249,7 @@ export class AIIntelFetcher {
         headers: {
           'X-API-Key': apiKey,
         },
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       }
     );
 
@@ -368,6 +375,7 @@ export class AIIntelFetcher {
             headers: {
               'X-API-Key': apiKey,
             },
+            signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
           }
         );
 
@@ -481,8 +489,8 @@ export class AIIntelFetcher {
   async fetchYouTube(channelId: string, authorName?: string): Promise<RawContent[]> {
     const safeChannelId = assertSafeYouTubeId(channelId, 'channel');
     try {
-      // Get recent videos without invoking a shell (prevents command injection)
-      const output = execFileSync(
+      // Get recent videos asynchronously without invoking a shell (non-blocking & prevents command injection)
+      const { stdout } = await execFileAsync(
         'yt-dlp',
         [
           '--flat-playlist',
@@ -491,10 +499,10 @@ export class AIIntelFetcher {
           '20',
           `https://www.youtube.com/channel/${safeChannelId}/videos`,
         ],
-        { maxBuffer: 10 * 1024 * 1024, timeout: 60000, stdio: ['ignore', 'pipe', 'ignore'] }
+        { maxBuffer: 10 * 1024 * 1024, timeout: 60000 }
       );
 
-      const videos = output
+      const videos = stdout
         .toString()
         .trim()
         .split('\n')
@@ -547,9 +555,11 @@ export class AIIntelFetcher {
 
   private async fetchYouTubeTranscript(videoId: string): Promise<string | null> {
     const safeVideoId = assertSafeYouTubeId(videoId, 'video');
-    const tempFile = path.join('/tmp', `${safeVideoId}.en.json3`);
+    const tempDir = await mkdtemp(path.join(os.tmpdir(), 'hypedelta-yt-'));
+    const outputTemplate = path.join(tempDir, '%(id)s');
+    const tempFile = path.join(tempDir, `${safeVideoId}.en.json3`);
     try {
-      execFileSync(
+      await execFileAsync(
         'yt-dlp',
         [
           '--skip-download',
@@ -559,10 +569,10 @@ export class AIIntelFetcher {
           '--sub-format',
           'json3',
           '-o',
-          '/tmp/%(id)s',
+          outputTemplate,
           `https://youtube.com/watch?v=${safeVideoId}`,
         ],
-        { maxBuffer: 10 * 1024 * 1024, timeout: 30000, stdio: ['ignore', 'pipe', 'ignore'] }
+        { maxBuffer: 10 * 1024 * 1024, timeout: 30000 }
       );
 
       const raw = await readFile(tempFile, 'utf8');
@@ -576,7 +586,7 @@ export class AIIntelFetcher {
     } catch {
       return null;
     } finally {
-      await rm(tempFile, { force: true }).catch(() => {});
+      await rm(tempDir, { recursive: true, force: true }).catch(() => {});
     }
   }
 
@@ -665,7 +675,8 @@ export class AIIntelFetcher {
       body: JSON.stringify({
         query,
         variables: { tagSlug: tag }
-      })
+      }),
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
 
     if (!response.ok) {
@@ -716,7 +727,9 @@ export class AIIntelFetcher {
       sortOrder: 'descending'
     });
 
-    const response = await fetch(`http://export.arxiv.org/api/query?${params}`);
+    const response = await fetch(`https://export.arxiv.org/api/query?${params}`, {
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
     if (!response.ok) {
       throw new Error(`arXiv API error: ${response.status}`);
     }
@@ -747,7 +760,10 @@ export class AIIntelFetcher {
   async fetchBluesky(handle: string, authorName?: string): Promise<RawContent[]> {
     // Use AT Protocol public API
     const response = await fetch(
-      `https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed?actor=${encodeURIComponent(handle)}&limit=50`
+      `https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed?actor=${encodeURIComponent(handle)}&limit=50`,
+      {
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      }
     );
 
     if (!response.ok) {

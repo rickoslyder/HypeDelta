@@ -5,10 +5,19 @@
  * shared between the Web CLI runner (`apps/web/src/lib/cli-runner.ts`), Admin API
  * routes, and the Worker Scheduler (`src/scheduler.ts`).
  *
+ * Scope Boundary (Single-Process In-Memory Locking):
+ * - `OperationCoordinator` enforces atomic, synchronous mutual exclusion strictly
+ *   within a SINGLE Node.js process (e.g., inside the web server process OR inside
+ *   the worker scheduler process).
+ * - Cross-process / cross-container serialization between the `worker` container
+ *   and `web`-spawned CLI subprocesses is NOT provided by this in-memory map alone;
+ *   cross-container `process` / `synthesize` runs pair this coordinator with the
+ *   PostgreSQL session advisory lock helper (`withAdvisoryLock` in `src/storage.ts`).
+ *
  * Formally verified:
  * - Finite conflict & slot transition tables exported to Lean 4 (`formal/lean/`).
- * - Concurrent acquire / timeout / terminate / late-close fencing verified in
- *   TLA+ (`formal/tla/OperationLease.tla`).
+ * - Single-process concurrent acquire / timeout / terminate / close-gated release
+ *   fencing verified in TLA+ (`formal/tla/OperationLease.tla`).
  */
 
 // ============================================================================
@@ -84,6 +93,31 @@ export const OPERATION_SLOT_TRANSITIONS: readonly OperationSlotTransitionRule[] 
   { from: 'terminating', event: 'release', allowed: true, next: 'idle', occupiesLock: false },
 ];
 
+const SLOT_TRANSITION_INDEX = new Map<string, OperationSlotTransitionRule>(
+  OPERATION_SLOT_TRANSITIONS.map((rule) => [`${rule.from}::${rule.event}`, rule])
+);
+
+/**
+ * Look up the canonical, Lean-proved slot transition rule for `(from, event)`.
+ */
+export function transitionOperationSlot(
+  from: OperationSlotState,
+  event: OperationSlotEvent
+): OperationSlotTransitionRule {
+  const rule = SLOT_TRANSITION_INDEX.get(`${from}::${event}`);
+  if (!rule) {
+    throw new Error(`Missing operation slot transition rule for (${from}, ${event})`);
+  }
+  return rule;
+}
+
+export function canTransitionOperationSlot(
+  from: OperationSlotState,
+  event: OperationSlotEvent
+): boolean {
+  return transitionOperationSlot(from, event).allowed;
+}
+
 // ============================================================================
 // GENERATION-FENCED OPERATION COORDINATOR (SINGLE STATE OWNER)
 // ============================================================================
@@ -106,6 +140,7 @@ export class OperationCoordinator {
   /**
    * Atomically check conflicts and acquire a generation-fenced lease.
    * Synchronous so check-and-acquire has zero await gap (eliminates TOCTOU).
+   * Slot transitions are driven directly by `OPERATION_SLOT_TRANSITIONS`.
    */
   tryAcquire(operationId: OperationId, nowMs: number = Date.now()): AcquireResult {
     const conflicting: OperationId[] = [];
@@ -119,10 +154,16 @@ export class OperationCoordinator {
       return { acquired: false, conflicting };
     }
 
+    const currentState: OperationSlotState = this.leases.get(operationId)?.state ?? 'idle';
+    const rule = transitionOperationSlot(currentState, 'acquire');
+    if (!rule.allowed || rule.next === 'idle') {
+      return { acquired: false, conflicting: [operationId] };
+    }
+
     const lease: ActiveLease = {
       operationId,
       token: this.nextToken++,
-      state: 'running',
+      state: rule.next,
       acquiredAt: nowMs,
     };
     this.leases.set(operationId, lease);
@@ -135,10 +176,12 @@ export class OperationCoordinator {
    */
   markTerminating(operationId: OperationId, token: number): boolean {
     const current = this.leases.get(operationId);
-    if (!current || current.token !== token || current.state !== 'running') {
+    const currentState: OperationSlotState = current?.state ?? 'idle';
+    const rule = transitionOperationSlot(currentState, 'timeout');
+    if (!current || current.token !== token || !rule.allowed || rule.next === 'idle') {
       return false;
     }
-    this.leases.set(operationId, { ...current, state: 'terminating' });
+    this.leases.set(operationId, { ...current, state: rule.next });
     return true;
   }
 
@@ -148,10 +191,16 @@ export class OperationCoordinator {
    */
   release(operationId: OperationId, token: number): boolean {
     const current = this.leases.get(operationId);
-    if (!current || current.token !== token) {
+    const currentState: OperationSlotState = current?.state ?? 'idle';
+    const rule = transitionOperationSlot(currentState, 'release');
+    if (!current || current.token !== token || !rule.allowed) {
       return false;
     }
-    this.leases.delete(operationId);
+    if (!rule.occupiesLock) {
+      this.leases.delete(operationId);
+    } else if (rule.next !== 'idle') {
+      this.leases.set(operationId, { ...current, state: rule.next });
+    }
     return true;
   }
 

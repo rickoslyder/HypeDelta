@@ -1,15 +1,19 @@
 "use client";
 
-import { useEffect, useReducer, useRef } from "react";
+import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import Link from "next/link";
 import type { OperationId } from "@hypedelta/core";
 import {
   createInitialOperationsState,
+  createServerStatusPoller,
   isAbortError,
   isOperationDisabledInUI,
   operationsReducer,
   safeParseApiResponse,
+  shouldPollServerStatus,
+  SERVER_STATUS_POLL_INTERVAL_MS,
   type OperationSlotView,
+  type ServerStatusPoller,
 } from "@/lib/ui-reducers";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -28,39 +32,55 @@ import {
 
 export default function OperationsPage() {
   const [state, dispatch] = useReducer(operationsReducer, undefined, createInitialOperationsState);
+  const [isRefreshingStatus, setIsRefreshingStatus] = useState(false);
   const controllersRef = useRef<Map<OperationId, AbortController>>(new Map());
+  const pollerRef = useRef<ServerStatusPoller | null>(null);
   const mountedRef = useRef(true);
   const nextRequestIdRef = useRef(1);
 
-  useEffect(() => {
-    mountedRef.current = true;
-    const statusController = new AbortController();
-
-    async function syncServerStatus() {
-      try {
-        const res = await fetch("/api/admin/pipeline", { signal: statusController.signal });
-        const parsed = await safeParseApiResponse<{ operations?: OperationId[] }>(res);
-        if (!mountedRef.current) return;
-        if (parsed.ok && Array.isArray(parsed.data.operations)) {
-          dispatch({ type: "SYNC_SERVER_STATUS", activeOperations: parsed.data.operations });
-        }
-      } catch {
-        // Ignore abort / offline status probe
+  const refreshServerStatus = useCallback(async () => {
+    const poller = pollerRef.current;
+    if (!poller) return;
+    setIsRefreshingStatus(true);
+    try {
+      await poller.probe();
+    } finally {
+      if (mountedRef.current) {
+        setIsRefreshingStatus(false);
       }
     }
+  }, []);
 
-    void syncServerStatus();
+  useEffect(() => {
+    mountedRef.current = true;
+    const poller = createServerStatusPoller({
+      intervalMs: SERVER_STATUS_POLL_INTERVAL_MS,
+      fetchStatus: (signal) => fetch("/api/admin/pipeline", { signal }),
+      onSync: (activeOperations) => {
+        if (!mountedRef.current) return;
+        dispatch({ type: "SYNC_SERVER_STATUS", activeOperations });
+      },
+    });
+    pollerRef.current = poller;
+    void poller.probe();
 
     const controllers = controllersRef.current;
     return () => {
       mountedRef.current = false;
-      statusController.abort();
+      poller.dispose();
+      pollerRef.current = null;
       for (const controller of controllers.values()) {
         controller.abort();
       }
       controllers.clear();
     };
   }, []);
+
+  const hasServerActive = shouldPollServerStatus(state);
+
+  useEffect(() => {
+    pollerRef.current?.setPolling(hasServerActive);
+  }, [hasServerActive]);
 
   const runOperation = async (operation: OperationId, options: Record<string, unknown> = {}) => {
     if (isOperationDisabledInUI(state, operation)) return;
@@ -89,6 +109,10 @@ export default function OperationsPage() {
           requestId,
           error: parsed.error,
         });
+        // Re-sync server status on HTTP 409 conflict so active operations are tracked and polled
+        if (parsed.status === 409) {
+          void pollerRef.current?.probe();
+        }
       } else {
         dispatch({
           type: "SUCCEED",
@@ -102,6 +126,8 @@ export default function OperationsPage() {
       if (!mountedRef.current) return;
       if (isAbortError(error)) {
         dispatch({ type: "ABORT", operation, requestId });
+        // Server job may still be running after client stops waiting; re-sync immediately
+        void pollerRef.current?.probe();
       } else {
         dispatch({
           type: "FAIL",
@@ -147,12 +173,23 @@ export default function OperationsPage() {
             Trigger data pipeline operations manually.
           </p>
         </div>
-        {state.serverActive.length > 0 && (
-          <Badge variant="secondary" className="gap-1.5">
-            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            Server running: {state.serverActive.join(", ")}
-          </Badge>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {state.serverActive.length > 0 && (
+            <Badge variant="secondary" className="gap-1.5">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              Server running: {state.serverActive.join(", ")}
+            </Badge>
+          )}
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => void refreshServerStatus()}
+            disabled={isRefreshingStatus}
+          >
+            <RefreshCw className={`h-3.5 w-3.5 mr-1.5 ${isRefreshingStatus ? "animate-spin" : ""}`} />
+            Refresh status
+          </Button>
+        </div>
       </div>
 
       <div className="grid gap-6 md:grid-cols-2">

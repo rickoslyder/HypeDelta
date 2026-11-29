@@ -1,27 +1,33 @@
 /**
- * CLI Runner Concurrency, Timeout-Fencing, and Pipeline-Lock Tests (Fake Timers)
+ * CLI Runner Concurrency, Process-Group Escalation, Close-Gated Release & Pipeline Tests
  *
  * Directly tests the exact race conditions modeled in `formal/tla/OperationLease.tla`:
- * 1. Concurrent conflicting operations fail fast with conflict = true
- * 2. Timeout transitions lease to `terminating` (NO zombie overlap while child lives)
- * 3. Late `close` from a previously killed child CANNOT clobber a newer holder's lock
- * 4. `runPipeline` holds the exclusive `pipeline` lease across all 3 stages with zero gap
+ * 1. Spawns local `tsx` directly (never `npx`) with detached POSIX process groups
+ * 2. Concurrent conflicting operations fail fast with conflict = true
+ * 3. Timeout transitions lease to `terminating`, escalates `SIGTERM` -> `SIGKILL` to
+ *    the entire process group (`process.kill(-pid, signal)` with `child.kill` fallback),
+ *    and NEVER releases the lease pre-exit (release happens strictly on `"close"`)
+ * 4. Late `close` from a previously killed child CANNOT clobber a newer holder's lock
+ * 5. `runPipeline` holds the exclusive `pipeline` lease continuously across all 3 stages
+ *    and propagates stage timeouts to `markTerminating("pipeline", token)`
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { EventEmitter } from "node:events";
-import type { ChildProcess } from "node:child_process";
+import type { ChildProcess, SpawnOptions } from "node:child_process";
 import { OperationCoordinator } from "@hypedelta/core";
 import { runCliCommand, runPipeline, type SpawnFn } from "@/lib/cli-runner";
 
 interface FakeChild extends EventEmitter {
+  pid?: number;
   stdout: EventEmitter;
   stderr: EventEmitter;
   kill: ReturnType<typeof vi.fn>;
 }
 
-function createFakeChild(): FakeChild {
+function createFakeChild(pid?: number): FakeChild {
   const child = new EventEmitter() as FakeChild;
+  child.pid = pid;
   child.stdout = new EventEmitter();
   child.stderr = new EventEmitter();
   child.kill = vi.fn();
@@ -38,15 +44,16 @@ describe("cli-runner OperationCoordinator integration", () => {
     vi.restoreAllMocks();
   });
 
-  it("holds lock in terminating state on timeout until child exits and prevents stale-close clobber", async () => {
+  it("spawns local tsx directly with detached process group, escalates -pid SIGTERM->SIGKILL, and releases ONLY on close", async () => {
     const coordinator = new OperationCoordinator();
-    const child1 = createFakeChild();
-    const child2 = createFakeChild();
-    let callCount = 0;
+    const child1 = createFakeChild(42424);
+    const child2 = createFakeChild(42425);
+    const spawnCalls: Array<{ cmd: string; args: readonly string[]; opts: SpawnOptions }> = [];
+    const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
 
-    const spawnFn: SpawnFn = vi.fn(() => {
-      callCount++;
-      return (callCount === 1 ? child1 : child2) as unknown as ChildProcess;
+    const spawnFn: SpawnFn = vi.fn((cmd, args, opts) => {
+      spawnCalls.push({ cmd, args, opts });
+      return (spawnCalls.length === 1 ? child1 : child2) as unknown as ChildProcess;
     });
 
     const p1 = runCliCommand("fetch", ["--days", "1"], {
@@ -57,6 +64,13 @@ describe("cli-runner OperationCoordinator integration", () => {
       coordinator,
     });
 
+    // Must spawn `tsx` directly (NOT `npx`) with detached process group on POSIX
+    expect(spawnCalls).toHaveLength(1);
+    expect(spawnCalls[0].cmd).not.toBe("npx");
+    expect(spawnCalls[0].cmd).toMatch(/tsx(\.cmd)?$/);
+    expect(spawnCalls[0].args).toEqual(["src/cli.ts", "fetch", "--days", "1"]);
+    expect(spawnCalls[0].opts.detached).toBe(process.platform !== "win32");
+
     // While child1 is running, a second fetch is blocked with conflict=true
     const blocked1 = await runCliCommand("fetch", ["--days", "1"], {
       operationId: "fetch",
@@ -65,9 +79,13 @@ describe("cli-runner OperationCoordinator integration", () => {
     });
     expect(blocked1.conflict).toBe(true);
 
-    // Timeout fires -> SIGTERM sent, lease becomes `terminating` (STILL BLOCKED!)
+    // Timeout fires -> process group receives SIGTERM, lease becomes `terminating` (STILL BLOCKED!)
     await vi.advanceTimersByTimeAsync(1000);
-    expect(child1.kill).toHaveBeenCalledWith("SIGTERM");
+    if (process.platform !== "win32") {
+      expect(killSpy).toHaveBeenCalledWith(-42424, "SIGTERM");
+    } else {
+      expect(child1.kill).toHaveBeenCalledWith("SIGTERM");
+    }
     expect(coordinator.getLease("fetch")?.state).toBe("terminating");
 
     const blockedWhileTerminating = await runCliCommand("fetch", ["--days", "1"], {
@@ -77,12 +95,28 @@ describe("cli-runner OperationCoordinator integration", () => {
     });
     expect(blockedWhileTerminating.conflict).toBe(true);
 
-    // Grace period expires -> SIGKILL sent and lease released
+    // Grace period expires -> SIGKILL escalated to process group, BUT lease stays held until `close`!
     await vi.advanceTimersByTimeAsync(500);
-    expect(child1.kill).toHaveBeenCalledWith("SIGKILL");
+    if (process.platform !== "win32") {
+      expect(killSpy).toHaveBeenCalledWith(-42424, "SIGKILL");
+    } else {
+      expect(child1.kill).toHaveBeenCalledWith("SIGKILL");
+    }
+    expect(coordinator.getLease("fetch")?.state).toBe("terminating");
+
+    const stillBlockedBeforeClose = await runCliCommand("fetch", ["--days", "1"], {
+      operationId: "fetch",
+      spawnFn,
+      coordinator,
+    });
+    expect(stillBlockedBeforeClose.conflict).toBe(true);
+
+    // Only when OS confirms child exit via `close` is the lease released!
+    child1.emit("close", null);
     const res1 = await p1;
     expect(res1.success).toBe(false);
     expect(res1.error).toContain("timed out");
+    expect(res1.error).toContain("(killed)");
     expect(coordinator.isRunning("fetch")).toBe(false);
 
     // Now child2 acquires `fetch` with a new generation token
@@ -94,7 +128,7 @@ describe("cli-runner OperationCoordinator integration", () => {
     const token2 = coordinator.getLease("fetch")?.token;
     expect(token2).toBeDefined();
 
-    // Stale `close` event from child1 MUST NOT clobber child2's lease!
+    // Duplicate/stale `close` event from child1 MUST NOT clobber child2's lease!
     child1.emit("close", 143);
     expect(coordinator.getLease("fetch")?.token).toBe(token2);
 
@@ -104,6 +138,35 @@ describe("cli-runner OperationCoordinator integration", () => {
     const res2 = await p2;
     expect(res2.success).toBe(true);
     expect(coordinator.isRunning("fetch")).toBe(false);
+  });
+
+  it("falls back to child.kill when process-group kill throws ESRCH or pid is absent", async () => {
+    const coordinator = new OperationCoordinator();
+    const child = createFakeChild(51515);
+    vi.spyOn(process, "kill").mockImplementation(() => {
+      throw new Error("ESRCH");
+    });
+
+    const spawnFn: SpawnFn = vi.fn(() => child as unknown as ChildProcess);
+
+    const p = runCliCommand("process", ["--limit", "10"], {
+      operationId: "process",
+      timeout: 500,
+      killGraceMs: 250,
+      spawnFn,
+      coordinator,
+    });
+
+    await vi.advanceTimersByTimeAsync(500);
+    expect(child.kill).toHaveBeenCalledWith("SIGTERM");
+
+    await vi.advanceTimersByTimeAsync(250);
+    expect(child.kill).toHaveBeenCalledWith("SIGKILL");
+
+    child.emit("close", 137);
+    const res = await p;
+    expect(res.success).toBe(false);
+    expect(coordinator.isRunning("process")).toBe(false);
   });
 
   it("runPipeline holds exclusive pipeline lock continuously across fetch -> process -> synthesize", async () => {
@@ -130,7 +193,6 @@ describe("cli-runner OperationCoordinator integration", () => {
     await flushMicrotasks();
     expect(children).toHaveLength(1);
     expect(coordinator.isRunning("pipeline")).toBe(true);
-    // Concurrent fetch or pipeline is rejected while pipeline runs
     expect(coordinator.tryAcquire("fetch").acquired).toBe(false);
     expect(coordinator.tryAcquire("pipeline").acquired).toBe(false);
 
@@ -154,6 +216,40 @@ describe("cli-runner OperationCoordinator integration", () => {
 
     expect(result.success).toBe(true);
     expect(observedLocksAtSpawn).toEqual([["pipeline"], ["pipeline"], ["pipeline"]]);
+    expect(coordinator.isRunning("pipeline")).toBe(false);
+  });
+
+  it("runPipeline marks the parent pipeline lease terminating when a stage times out and waits for child close", async () => {
+    const coordinator = new OperationCoordinator();
+    const fetchChild = createFakeChild(61616);
+    vi.spyOn(process, "kill").mockImplementation(() => true);
+
+    const spawnFn: SpawnFn = vi.fn(() => fetchChild as unknown as ChildProcess);
+
+    const pipelinePromise = runPipeline(7, 100, {
+      spawnFn,
+      coordinator,
+      stageTimeoutMs: 1000,
+      killGraceMs: 500,
+    });
+
+    await Promise.resolve();
+    expect(coordinator.getLease("pipeline")?.state).toBe("running");
+
+    // Stage 1 times out -> parent `pipeline` lease MUST transition to `terminating`!
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(coordinator.getLease("pipeline")?.state).toBe("terminating");
+    expect(coordinator.tryAcquire("fetch").acquired).toBe(false);
+
+    // Grace period expires -> still terminating until child closes
+    await vi.advanceTimersByTimeAsync(500);
+    expect(coordinator.getLease("pipeline")?.state).toBe("terminating");
+
+    // Child exits -> pipeline fails at fetch stage and releases lease cleanly
+    fetchChild.emit("close", null);
+    const result = await pipelinePromise;
+    expect(result.success).toBe(false);
+    expect(result.failedStage).toBe("fetch");
     expect(coordinator.isRunning("pipeline")).toBe(false);
   });
 });

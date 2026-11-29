@@ -596,6 +596,8 @@ export interface QueryResult {
 // GLM CLIENT (Direct Z.ai access for fallback)
 // ============================================================================
 
+const FETCH_TIMEOUT_MS = 30_000;
+
 export const ZAI_CONFIG = {
   // Support both GLM_* (docker-compose) and ZAI_* (legacy) naming conventions.
   // Falls back to ANTHROPIC_API_KEY because Z.ai exposes an Anthropic-compatible
@@ -632,7 +634,8 @@ export class GLMClient {
         temperature: options.temperature ?? 0.7,
         max_tokens: options.maxTokens ?? 4096,
         response_format: options.responseFormat
-      })
+      }),
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
 
     if (!response.ok) {

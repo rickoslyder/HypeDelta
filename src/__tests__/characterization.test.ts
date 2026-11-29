@@ -208,3 +208,18 @@ describe('Characterization: Orchestrator pre-filtering and attribution', () => {
     warnSpy.mockRestore();
   });
 });
+
+describe('Characterization: Architecture ratchet scanner accuracy', () => {
+  it('does not mask `: any` after https:// URLs and catches generic any types', async () => {
+    const ratchetScriptPath = ['..', '..', 'scripts', 'check-architecture-ratchets.ts'].join('/');
+    const { countExplicitAny } = (await import(/* @vite-ignore */ ratchetScriptPath)) as {
+      countExplicitAny: (source: string) => number;
+    };
+
+    expect(countExplicitAny('const url = "https://example.com"; const x: any = 1;')).toBe(1);
+    expect(countExplicitAny('const re = /^https?:\\/\\/\\S+$/; const y: any = 2;')).toBe(1);
+    expect(countExplicitAny('type A = Record<string, any>; type B = Promise<any>;')).toBe(2);
+    expect(countExplicitAny('type C = Map<any, unknown>; const z = foo as any;')).toBe(2);
+    expect(countExplicitAny('const ok = "https://example.com"; const p = Promise.any([]);')).toBe(0);
+  });
+});

@@ -15,6 +15,15 @@ export type PoolType = InstanceType<typeof Pool>;
 export type DbClient = pg.PoolClient;
 
 import type { SourceType, ContentCategory } from './types';
+import {
+  isResolvedLifecycleState,
+  normalizePredictionStatus,
+  statusToTransitionEvent,
+  toLifecycleState,
+  transitionPredictionState,
+  type PredictionLifecycleState,
+  type PredictionTransitionEvent,
+} from './core';
 
 // ============================================================================
 // TYPES
@@ -113,6 +122,82 @@ export interface Prediction {
 
 export function createDatabasePool(connectionString: string): PoolType {
   return new Pool({ connectionString });
+}
+
+// ============================================================================
+// CROSS-PROCESS POSTGRESQL SESSION ADVISORY LOCKS
+// ============================================================================
+
+/**
+ * Deterministic PostgreSQL bigint advisory lock keys for cross-container
+ * mutual exclusion between the worker scheduler and web-spawned CLI runs.
+ * Uses a single shared key for `process` and `synthesize` mirroring the
+ * `OperationCoordinator` conflict rule (no multi-lock deadlock possible).
+ */
+export const PG_ADVISORY_LOCK_KEYS = {
+  processSynthesize: 748291001,
+  fetch: 748291002,
+} as const;
+
+export type AdvisoryLockName = keyof typeof PG_ADVISORY_LOCK_KEYS;
+
+export interface AdvisoryLockResult<T> {
+  readonly acquired: boolean;
+  readonly value?: T;
+}
+
+/**
+ * Execute `fn` while holding a PostgreSQL session advisory lock on a dedicated
+ * connection checked out from `pool`.
+ *
+ * - `wait: false` (default): calls `pg_try_advisory_lock` and returns
+ *   `{ acquired: false }` immediately when another process holds the lock.
+ * - `wait: true`: calls `pg_advisory_lock` so cross-container CLI + worker runs
+ *   serialize cleanly without schema migrations.
+ * - Always unlocks on the same connection in `finally`; if unlock fails, passes
+ *   the unlock error to `client.release(releaseErr)` so `pg` destroys the bad
+ *   session (which also drops the advisory lock server-side) without masking
+ *   any error thrown by `fn`.
+ */
+export async function withAdvisoryLock<T>(
+  pool: PoolType,
+  lockName: AdvisoryLockName,
+  fn: () => Promise<T>,
+  options: { wait?: boolean } = {}
+): Promise<AdvisoryLockResult<T>> {
+  const lockKey = PG_ADVISORY_LOCK_KEYS[lockName];
+  const client = await pool.connect();
+  let locked = false;
+  let releaseErr: Error | undefined;
+
+  try {
+    if (options.wait) {
+      await client.query('SELECT pg_advisory_lock($1::bigint)', [lockKey]);
+      locked = true;
+    } else {
+      const res = await client.query<{ acquired: boolean }>(
+        'SELECT pg_try_advisory_lock($1::bigint) AS acquired',
+        [lockKey]
+      );
+      locked = Boolean(res.rows[0]?.acquired);
+      if (!locked) {
+        return { acquired: false };
+      }
+    }
+
+    const value = await fn();
+    return { acquired: true, value };
+  } finally {
+    if (locked) {
+      try {
+        await client.query('SELECT pg_advisory_unlock($1::bigint)', [lockKey]);
+      } catch (err) {
+        releaseErr = err instanceof Error ? err : new Error(String(err));
+        console.error(`Failed to release PostgreSQL advisory lock '${lockName}'; destroying client:`, releaseErr);
+      }
+    }
+    client.release(releaseErr);
+  }
 }
 
 class BaseStore {
@@ -475,15 +560,98 @@ export class PredictionTracker extends BaseStore {
     return id;
   }
 
-  async updateStatus(id: string, status: string, accuracyScore?: number, evidence?: string): Promise<void> {
-    await this.execute(`
-      UPDATE predictions SET
-        status = $2,
-        accuracy_score = $3,
-        evidence = $4,
-        verified_at = NOW()
-      WHERE id = $1
-    `, [id, status, accuracyScore, evidence]);
+  async updateStatus(
+    id: string,
+    status: string,
+    accuracyScore?: number,
+    evidence?: string,
+    options: { allowReopen?: boolean } = {}
+  ): Promise<{ fromState: PredictionLifecycleState; nextState: PredictionLifecycleState }> {
+    const trimmedStatus = status.trim().toLowerCase();
+    let event: PredictionTransitionEvent;
+    if (trimmedStatus === 'unreviewed' || trimmedStatus === 'reopen') {
+      event = 'reopen';
+    } else {
+      const normalized = normalizePredictionStatus(status);
+      if (!normalized) {
+        throw new Error(`Invalid prediction status: ${status}`);
+      }
+      event = statusToTransitionEvent(normalized);
+    }
+
+    const existing = await this.queryOne<{ status: string | null }>(
+      `SELECT status FROM predictions WHERE id = $1`,
+      [id]
+    );
+    if (!existing) {
+      throw new Error(`Prediction not found: ${id}`);
+    }
+
+    const fromState = toLifecycleState(existing.status);
+    let rule = transitionPredictionState(existing.status, event);
+
+    // Explicit reopen path for resolved verdicts: verify the Lean-proved
+    // two-step `resolved --reopen--> unreviewed --event--> target` protocol.
+    if (!rule.allowed && options.allowReopen && event !== 'reopen' && isResolvedLifecycleState(fromState)) {
+      const reopened = transitionPredictionState(existing.status, 'reopen');
+      if (reopened.allowed) {
+        rule = transitionPredictionState(reopened.next, event);
+      }
+    }
+
+    if (!rule.allowed) {
+      throw new Error(
+        `Disallowed prediction transition for ${id}: cannot apply '${event}' from '${fromState}' without allowReopen`
+      );
+    }
+
+    let updated: { id: string } | null;
+    if (rule.next === 'unreviewed') {
+      updated = await this.queryOne<{ id: string }>(
+        `UPDATE predictions SET
+          status = NULL,
+          accuracy_score = NULL,
+          evidence = $2,
+          verified_at = NULL
+        WHERE id = $1
+          AND status IS NOT DISTINCT FROM $3
+        RETURNING id`,
+        [id, evidence, existing.status]
+      );
+    } else if (options.allowReopen) {
+      updated = await this.queryOne<{ id: string }>(
+        `UPDATE predictions SET
+          status = $2,
+          accuracy_score = $3,
+          evidence = $4,
+          verified_at = NOW()
+        WHERE id = $1
+          AND status IS NOT DISTINCT FROM $5
+        RETURNING id`,
+        [id, rule.next, accuracyScore, evidence, existing.status]
+      );
+    } else {
+      // Atomic CAS guard prevents concurrent clobbering of already-resolved verdicts
+      updated = await this.queryOne<{ id: string }>(
+        `UPDATE predictions SET
+          status = $2,
+          accuracy_score = $3,
+          evidence = $4,
+          verified_at = NOW()
+        WHERE id = $1
+          AND (status IS NULL OR status = 'too-early')
+        RETURNING id`,
+        [id, rule.next, accuracyScore, evidence]
+      );
+    }
+
+    if (!updated) {
+      throw new Error(
+        `Concurrent modification prevented transition for prediction ${id} (expected '${fromState}')`
+      );
+    }
+
+    return { fromState, nextState: rule.next };
   }
 
   async getPending(timeframe?: string): Promise<Prediction[]> {

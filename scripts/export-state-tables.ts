@@ -16,6 +16,7 @@ import {
   PREDICTION_LIFECYCLE_STATES,
   PREDICTION_TRANSITION_EVENTS,
   PREDICTION_TRANSITION_TABLE,
+  isResolvedLifecycleState,
   OPERATION_IDS,
   OPERATION_CONFLICT_TABLE,
   OPERATION_SLOT_STATES,
@@ -74,6 +75,9 @@ function leanBool(b: boolean): string {
 export function generateLeanTables(): string {
   const predStatesList = PREDICTION_LIFECYCLE_STATES.map((s) => `.${PRED_STATE_CTOR[s]}`).join(', ');
   const predEventsList = PREDICTION_TRANSITION_EVENTS.map((e) => `.${PRED_EVENT_CTOR[e]}`).join(', ');
+  const resolvedStateArms = PREDICTION_LIFECYCLE_STATES.map(
+    (s) => `  | .${PRED_STATE_CTOR[s]} => ${leanBool(isResolvedLifecycleState(s))}`
+  ).join('\n');
 
   const predRows = PREDICTION_TRANSITION_TABLE.map(
     (r) =>
@@ -135,13 +139,7 @@ def allPredictionStates : List PredictionState := [${predStatesList}]
 def allPredictionEvents : List PredictionEvent := [${predEventsList}]
 
 def isResolvedState : PredictionState -> Bool
-  | .verified => true
-  | .falsified => true
-  | .partiallyVerified => true
-  | .unfalsifiable => true
-  | .ambiguous => true
-  | .unreviewed => false
-  | .tooEarly => false
+${resolvedStateArms}
 
 def predictionTransitionTable : List PredictionTransitionRule := [
 ${predRows}

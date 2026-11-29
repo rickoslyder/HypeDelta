@@ -6,11 +6,14 @@
  * gateway bodies, empty bodies, open-redirect attacks, and random action fuzzing.
  */
 
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
   createInitialOperationsState,
+  createServerStatusPoller,
   operationsReducer,
   isOperationDisabledInUI,
+  shouldPollServerStatus,
+  SERVER_STATUS_POLL_INTERVAL_MS,
   createInitialSourceToggleState,
   sourceToggleReducer,
   createInitialLoginState,
@@ -19,17 +22,24 @@ import {
   safeParseApiResponse,
   sanitizeRedirectPath,
   isAbortError,
+  type ResponseLike,
 } from "@/lib/ui-reducers";
 import { OPERATION_IDS, operationsConflict, type OperationId } from "@hypedelta/core";
 
-describe("sanitizeRedirectPath (open-redirect defense)", () => {
-  it("allows safe internal paths and rejects external/protocol-relative/backslash URLs", () => {
+describe("sanitizeRedirectPath (open-redirect & /login self-redirect defense)", () => {
+  it("allows safe internal paths and rejects external/protocol-relative/backslash/self-login URLs", () => {
     expect(sanitizeRedirectPath("/admin/sources")).toBe("/admin/sources");
     expect(sanitizeRedirectPath("/admin/operations?tab=1")).toBe("/admin/operations?tab=1");
+    expect(sanitizeRedirectPath("/login-help")).toBe("/login-help");
     expect(sanitizeRedirectPath("https://evil.com")).toBe("/admin");
     expect(sanitizeRedirectPath("//evil.com/phish")).toBe("/admin");
     expect(sanitizeRedirectPath("/\\evil.com")).toBe("/admin");
     expect(sanitizeRedirectPath("/admin\r\nSet-Cookie: x=1")).toBe("/admin");
+    expect(sanitizeRedirectPath("/login")).toBe("/admin");
+    expect(sanitizeRedirectPath("/login/")).toBe("/admin");
+    expect(sanitizeRedirectPath("/login?redirect=/admin")).toBe("/admin");
+    expect(sanitizeRedirectPath("/LOGIN#section")).toBe("/admin");
+    expect(sanitizeRedirectPath("/login/callback")).toBe("/admin");
     expect(sanitizeRedirectPath("")).toBe("/admin");
     expect(sanitizeRedirectPath(null)).toBe("/admin");
   });
@@ -139,11 +149,129 @@ describe("operationsReducer (out-of-order, abort, conflict, no stuck spinner)", 
       activeOperations: ["pipeline", "unknown-op" as OperationId],
     });
     expect(state.serverActive).toEqual(["pipeline"]);
+    expect(shouldPollServerStatus(state)).toBe(true);
     for (const op of OPERATION_IDS) {
       expect(isOperationDisabledInUI(state, op)).toBe(true);
       const next = operationsReducer(state, { type: "START", operation: op });
       expect(next).toBe(state);
     }
+  });
+
+  describe("createServerStatusPoller (no stranded /admin/operations UI)", () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    });
+
+    function jsonResponse(payload: unknown, status = 200): ResponseLike {
+      return {
+        ok: status >= 200 && status < 300,
+        status,
+        text: async () => JSON.stringify(payload),
+      };
+    }
+
+    it("polls every 4s while serverActive is non-empty, unblocks when server finishes, and stops polling", async () => {
+      let state = createInitialOperationsState();
+      const responses: OperationId[][] = [["pipeline"], ["pipeline"], []];
+      let probeCount = 0;
+
+      const poller = createServerStatusPoller({
+        intervalMs: SERVER_STATUS_POLL_INTERVAL_MS,
+        fetchStatus: async () => {
+          const ops = responses[Math.min(probeCount, responses.length - 1)];
+          probeCount++;
+          return jsonResponse({ running: ops.length > 0, operations: ops });
+        },
+        onSync: (activeOperations) => {
+          state = operationsReducer(state, { type: "SYNC_SERVER_STATUS", activeOperations });
+          poller.setPolling(shouldPollServerStatus(state));
+        },
+      });
+
+      // Initial mount probe sees active server pipeline -> all buttons blocked, polling starts
+      await poller.probe();
+      expect(state.serverActive).toEqual(["pipeline"]);
+      expect(isOperationDisabledInUI(state, "pipeline")).toBe(true);
+      expect(poller.isPolling()).toBe(true);
+      expect(probeCount).toBe(1);
+
+      // After 4s: server still running pipeline
+      await vi.advanceTimersByTimeAsync(SERVER_STATUS_POLL_INTERVAL_MS);
+      expect(probeCount).toBe(2);
+      expect(state.serverActive).toEqual(["pipeline"]);
+      expect(poller.isPolling()).toBe(true);
+
+      // After another 4s: server finishes -> buttons re-enable and polling stops!
+      await vi.advanceTimersByTimeAsync(SERVER_STATUS_POLL_INTERVAL_MS);
+      expect(probeCount).toBe(3);
+      expect(state.serverActive).toEqual([]);
+      expect(isOperationDisabledInUI(state, "pipeline")).toBe(false);
+      expect(poller.isPolling()).toBe(false);
+
+      // Advancing 40s produces ZERO additional probes
+      await vi.advanceTimersByTimeAsync(SERVER_STATUS_POLL_INTERVAL_MS * 10);
+      expect(probeCount).toBe(3);
+
+      poller.dispose();
+    });
+
+    it("re-syncs after ABORT or HTTP 409 and aborts in-flight probes on dispose()", async () => {
+      let state = createInitialOperationsState();
+      let capturedSignal: AbortSignal | null = null;
+      let serverOps: OperationId[] = ["fetch"];
+
+      const poller = createServerStatusPoller({
+        intervalMs: SERVER_STATUS_POLL_INTERVAL_MS,
+        fetchStatus: async (signal) => {
+          capturedSignal = signal;
+          return jsonResponse({ running: serverOps.length > 0, operations: serverOps });
+        },
+        onSync: (activeOperations) => {
+          state = operationsReducer(state, { type: "SYNC_SERVER_STATUS", activeOperations });
+          poller.setPolling(shouldPollServerStatus(state));
+        },
+      });
+
+      // User starts fetch, then clicks Cancel wait (ABORT) -> immediate re-sync picks up active server fetch
+      state = operationsReducer(state, { type: "START", operation: "fetch", requestId: 1 });
+      state = operationsReducer(state, { type: "ABORT", operation: "fetch", requestId: 1 });
+      expect(state.slots.fetch).toEqual({ status: "idle" });
+
+      await poller.probe();
+      expect(state.serverActive).toEqual(["fetch"]);
+      expect(isOperationDisabledInUI(state, "fetch")).toBe(true);
+      expect(poller.isPolling()).toBe(true);
+
+      // Start an in-flight hanging probe, then dispose (unmount) -> signal MUST abort!
+      let hangSignal: AbortSignal | null = null;
+      const hangingPoller = createServerStatusPoller({
+        fetchStatus: (signal) => {
+          hangSignal = signal;
+          return new Promise(() => {});
+        },
+        onSync: () => {},
+      });
+      void hangingPoller.probe();
+      expect(hangSignal).not.toBeNull();
+      expect(hangSignal!.aborted).toBe(false);
+      hangingPoller.dispose();
+      expect(hangSignal!.aborted).toBe(true);
+
+      // Clear server ops and verify recovery
+      serverOps = [];
+      await vi.advanceTimersByTimeAsync(SERVER_STATUS_POLL_INTERVAL_MS);
+      expect(capturedSignal).not.toBeNull();
+      expect(state.serverActive).toEqual([]);
+      expect(isOperationDisabledInUI(state, "fetch")).toBe(false);
+      expect(poller.isPolling()).toBe(false);
+
+      poller.dispose();
+    });
   });
 
   it("chaos: 500 random action sequences never produce conflicting simultaneously running slots", () => {

@@ -5,6 +5,13 @@
  * Formal model of HypeDelta's content ingestion -> claim extraction -> embedding
  * -> PostgreSQL transaction commit protocol across multiple cycles & arrivals.
  *
+ * Scope Boundary (Single-Process Locking + Cross-Container Advisory Locks):
+ * - `lockHolder` models single-process mutual exclusion enforced in-memory by
+ *   `OperationCoordinator` within one worker/scheduler Node.js process.
+ * - Cross-process / cross-container mutual exclusion between the worker scheduler
+ *   and web-triggered CLI `process`/`synthesize` runs is enforced separately via
+ *   PostgreSQL session advisory locks (`withAdvisoryLock` in `src/storage.ts`).
+ *
  * Compares:
  * - Fixed  (UseAtomicSingleFlight = TRUE):  Scheduler acquires single-flight `process`
  *                                           lock, selects only `processed = FALSE` rows,

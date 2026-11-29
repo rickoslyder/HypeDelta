@@ -4,10 +4,22 @@
  *
  * Formal model of HypeDelta's CLI operation lease & pipeline coordination protocol.
  *
+ * Scope Boundary (Single-Process Locking):
+ * - This model verifies single-process in-memory mutual exclusion within the web
+ *   server's `OperationCoordinator` instance managing spawned CLI child processes.
+ * - Cross-process / cross-container serialization between the web server's spawned
+ *   CLI commands and the separate worker scheduler container is enforced at the
+ *   database layer via PostgreSQL session advisory locks (`withAdvisoryLock` in
+ *   `src/storage.ts`), not by this in-memory coordinator alone.
+ *
  * Compares:
- * - Fixed  (UseFencedLease = TRUE):  Atomic conflict-aware acquire, `terminating`
- *                                    state holds lock until child exit, generation-
- *                                    fenced release, continuous `pipeline` lease.
+ * - Fixed  (UseFencedLease = TRUE):  Atomic conflict-aware acquire, direct `tsx`
+ *                                    detached process-group spawning, `terminating`
+ *                                    state holds lock across `SIGTERM` -> `SIGKILL`
+ *                                    escalation strictly until OS child `"close"`
+ *                                    exit (never pre-exit), generation-fenced release,
+ *                                    and continuous `pipeline` lease whose stage
+ *                                    timeouts propagate `markTerminating("pipeline")`.
  * - Buggy  (UseFencedLease = FALSE): Pre-hardening `cli-runner.ts` behavior where
  *                                    timeout deletes the lock before child exit and
  *                                    un-fenced `close` can clobber a newer lease.

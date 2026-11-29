@@ -414,6 +414,7 @@ export class AIIntelOrchestrator {
     // items commit together in a single transaction so a mid-batch failure can't
     // leave content marked processed without its claims or leave noise unmarked.
     const client = await this.contentStore.connect();
+    let releaseErr: Error | undefined;
     try {
       await client.query('BEGIN');
 
@@ -526,10 +527,15 @@ export class AIIntelOrchestrator {
 
       await client.query('COMMIT');
     } catch (e) {
-      await client.query('ROLLBACK');
+      try {
+        await client.query('ROLLBACK');
+      } catch (rollbackErr) {
+        releaseErr = rollbackErr instanceof Error ? rollbackErr : new Error(String(rollbackErr));
+        console.error('Failed to rollback transaction; destroying PG client:', releaseErr);
+      }
       throw e;
     } finally {
-      client.release();
+      client.release(releaseErr);
     }
   }
 

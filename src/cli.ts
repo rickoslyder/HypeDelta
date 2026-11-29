@@ -16,6 +16,7 @@ import { AIIntelOrchestrator, type BatchContentItem } from './index';
 import {
   initializeDatabase,
   createDatabasePool,
+  withAdvisoryLock,
   SourceStore,
   ContentStore,
   ClaimStore,
@@ -125,30 +126,37 @@ program
   .action(async (options) => {
     const pool = createDatabasePool(config.dbUrl);
     try {
-      const orchestrator = new AIIntelOrchestrator({ ...config, pool });
-      const contentStore = new ContentStore(pool);
+      await withAdvisoryLock(
+        pool,
+        'processSynthesize',
+        async () => {
+          const orchestrator = new AIIntelOrchestrator({ ...config, pool });
+          const contentStore = new ContentStore(pool);
 
-      const days = clampInt(options.days, 1, 1, 365);
-      const limit = clampInt(options.limit, 100, 1, 1000);
-      console.log(`Processing unprocessed content from last ${days} days...`);
+          const days = clampInt(options.days, 1, 1, 365);
+          const limit = clampInt(options.limit, 100, 1, 1000);
+          console.log(`Processing unprocessed content from last ${days} days...`);
 
-      const content = await contentStore.getUnprocessed(days, limit);
-      console.log(`Found ${content.length} unprocessed items to process`);
+          const content = await contentStore.getUnprocessed(days, limit);
+          console.log(`Found ${content.length} unprocessed items to process`);
 
-      if (content.length === 0) {
-        console.log('No unprocessed content found.');
-        return;
-      }
+          if (content.length === 0) {
+            console.log('No unprocessed content found.');
+            return;
+          }
 
-      const startTime = Date.now();
-      const result = await orchestrator.processBatch(content as unknown as BatchContentItem[]);
-      const elapsed = Date.now() - startTime;
+          const startTime = Date.now();
+          const result = await orchestrator.processBatch(content as unknown as BatchContentItem[]);
+          const elapsed = Date.now() - startTime;
 
-      console.log('\n📊 Processing Results:');
-      console.log(`  📥 Processed: ${result.processed}`);
-      console.log(`  ✓ Relevant: ${result.relevant}`);
-      console.log(`  📝 Claims extracted: ${result.claimsExtracted}`);
-      console.log(`  ⏱  Time: ${(elapsed / 1000).toFixed(1)}s`);
+          console.log('\n📊 Processing Results:');
+          console.log(`  📥 Processed: ${result.processed}`);
+          console.log(`  ✓ Relevant: ${result.relevant}`);
+          console.log(`  📝 Claims extracted: ${result.claimsExtracted}`);
+          console.log(`  ⏱  Time: ${(elapsed / 1000).toFixed(1)}s`);
+        },
+        { wait: true }
+      );
     } finally {
       await pool.end();
     }
@@ -164,54 +172,61 @@ program
   .action(async (options) => {
     const pool = createDatabasePool(config.dbUrl);
     try {
-      const orchestrator = new AIIntelOrchestrator({ ...config, pool });
-      const days = clampInt(options.days, 7, 1, 365);
+      await withAdvisoryLock(
+        pool,
+        'processSynthesize',
+        async () => {
+          const orchestrator = new AIIntelOrchestrator({ ...config, pool });
+          const days = clampInt(options.days, 7, 1, 365);
 
-      const synthOptions: SynthesisOptions = {
-        lookbackDays: days,
-        topics: (options.topics as Topic[] | undefined) || null,
-        generateDigest: options.digest
-      };
+          const synthOptions: SynthesisOptions = {
+            lookbackDays: days,
+            topics: (options.topics as Topic[] | undefined) || null,
+            generateDigest: options.digest
+          };
 
-      console.log(`Running synthesis (${days} day lookback)...`);
-      const startTime = Date.now();
+          console.log(`Running synthesis (${days} day lookback)...`);
+          const startTime = Date.now();
 
-      const result = await orchestrator.runSynthesis(synthOptions);
-      const elapsed = Date.now() - startTime;
+          const result = await orchestrator.runSynthesis(synthOptions);
+          const elapsed = Date.now() - startTime;
 
-      console.log('\n📊 Synthesis Results:');
-      console.log(`  📈 Topics analyzed: ${result.syntheses.length}`);
-      console.log(`  ⏱  Time: ${(elapsed / 1000).toFixed(1)}s`);
+          console.log('\n📊 Synthesis Results:');
+          console.log(`  📈 Topics analyzed: ${result.syntheses.length}`);
+          console.log(`  ⏱  Time: ${(elapsed / 1000).toFixed(1)}s`);
 
-      console.log('\n🔥 Hype Assessment:');
-      console.log(`  Overall field sentiment: ${(result.hypeAssessment.overallFieldSentiment * 100).toFixed(0)}% bullish`);
+          console.log('\n🔥 Hype Assessment:');
+          console.log(`  Overall field sentiment: ${(result.hypeAssessment.overallFieldSentiment * 100).toFixed(0)}% bullish`);
 
-      if (result.hypeAssessment.overhypedTopics.length > 0) {
-        console.log('\n  ⬆️  Overhyped:');
-        result.hypeAssessment.overhypedTopics.forEach(t => {
-          console.log(`    - ${t.topic} (${(t.score * 100).toFixed(0)}%): ${t.reasoning.slice(0, 60)}...`);
-        });
-      }
+          if (result.hypeAssessment.overhypedTopics.length > 0) {
+            console.log('\n  ⬆️  Overhyped:');
+            result.hypeAssessment.overhypedTopics.forEach(t => {
+              console.log(`    - ${t.topic} (${(t.score * 100).toFixed(0)}%): ${t.reasoning.slice(0, 60)}...`);
+            });
+          }
 
-      if (result.hypeAssessment.underhypedTopics.length > 0) {
-        console.log('\n  ⬇️  Underhyped:');
-        result.hypeAssessment.underhypedTopics.forEach(t => {
-          console.log(`    - ${t.topic} (${(Math.abs(t.score) * 100).toFixed(0)}%): ${t.reasoning.slice(0, 60)}...`);
-        });
-      }
+          if (result.hypeAssessment.underhypedTopics.length > 0) {
+            console.log('\n  ⬇️  Underhyped:');
+            result.hypeAssessment.underhypedTopics.forEach(t => {
+              console.log(`    - ${t.topic} (${(Math.abs(t.score) * 100).toFixed(0)}%): ${t.reasoning.slice(0, 60)}...`);
+            });
+          }
 
-      if (result.digest) {
-        const digestContent = result.digest;
-        if (options.output) {
-          const fs = await import('node:fs/promises');
-          await fs.writeFile(options.output, digestContent);
-          console.log(`\n📄 Digest written to ${options.output}`);
-        } else {
-          console.log('\n' + '='.repeat(80));
-          console.log(digestContent);
-          console.log('='.repeat(80));
-        }
-      }
+          if (result.digest) {
+            const digestContent = result.digest;
+            if (options.output) {
+              const fs = await import('node:fs/promises');
+              await fs.writeFile(options.output, digestContent);
+              console.log(`\n📄 Digest written to ${options.output}`);
+            } else {
+              console.log('\n' + '='.repeat(80));
+              console.log(digestContent);
+              console.log('='.repeat(80));
+            }
+          }
+        },
+        { wait: true }
+      );
     } finally {
       await pool.end();
     }
@@ -424,13 +439,21 @@ program
       let digest: unknown;
 
       if (options.generate) {
-        const orchestrator = new AIIntelOrchestrator({ ...config, pool });
-        console.log('Generating digest...');
-        const result = await orchestrator.runSynthesis({
-          lookbackDays: clampInt(options.days, 7, 1, 365),
-          generateDigest: true
-        });
-        digest = result.digest;
+        const locked = await withAdvisoryLock(
+          pool,
+          'processSynthesize',
+          async () => {
+            const orchestrator = new AIIntelOrchestrator({ ...config, pool });
+            console.log('Generating digest...');
+            const result = await orchestrator.runSynthesis({
+              lookbackDays: clampInt(options.days, 7, 1, 365),
+              generateDigest: true
+            });
+            return result.digest;
+          },
+          { wait: true }
+        );
+        digest = locked.value;
       } else {
         const latest = await synthesisStore.getLatest();
         digest = latest?.digest;
