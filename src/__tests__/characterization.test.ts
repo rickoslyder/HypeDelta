@@ -120,7 +120,6 @@ describe('Characterization: Orchestrator pre-filtering and attribution', () => {
       projectDir: '/tmp/test',
       dbUrl: 'postgresql://localhost/test',
       useSkills: false,
-      glmFallback: false,
     });
   });
 

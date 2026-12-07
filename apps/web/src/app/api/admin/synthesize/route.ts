@@ -1,60 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
-import { runSynthesize, isOperationRunning, isOperationBlocked } from "@/lib/cli-runner";
 import { isAuthenticatedRequest } from "@/lib/auth";
-import { parseOptionalJsonBody } from "@/lib/http";
-import { clampInt } from "@hypedelta/core";
 
-export async function POST(request: NextRequest) {
-  try {
-    if (!(await isAuthenticatedRequest(request))) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
+export const dynamic = "force-dynamic";
 
-    const parsed = await parseOptionalJsonBody(request);
-    if (!parsed.ok) {
-      return NextResponse.json({ error: "Invalid JSON request body" }, { status: 400 });
-    }
-
-    const safeDays = clampInt(parsed.body.days, 7, 1, 90);
-
-    const result = await runSynthesize(safeDays);
-
-    if (result.conflict) {
-      return NextResponse.json({ error: result.error }, { status: 409 });
-    }
-
-    if (result.success) {
-      return NextResponse.json({
-        success: true,
-        message: `Synthesize operation completed successfully (${safeDays} days)`,
-        output: result.output,
-      });
-    }
-
-    return NextResponse.json(
-      {
-        success: false,
-        error: result.error || "Synthesize operation failed",
-        output: result.output,
-      },
-      { status: 500 }
-    );
-  } catch (error) {
-    console.error("Failed to trigger synthesize:", error);
-    return NextResponse.json(
-      { error: "Failed to trigger synthesize operation" },
-      { status: 500 }
-    );
-  }
-}
-
-export async function GET(request: NextRequest) {
+async function notImplemented(request: NextRequest) {
   if (!(await isAuthenticatedRequest(request))) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
-  return NextResponse.json({
-    running: isOperationRunning("synthesize"),
-    blocked: isOperationBlocked("synthesize"),
-    operationId: "synthesize",
-  });
+  return NextResponse.json({ error: "Not Implemented" }, { status: 501 });
 }
+
+export const GET = notImplemented;
+export const POST = notImplemented;

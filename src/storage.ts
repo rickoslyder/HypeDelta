@@ -9,10 +9,15 @@
  * - Source metadata
  */
 
-import pg from 'pg';
-const { Pool } = pg;
-export type PoolType = InstanceType<typeof Pool>;
-export type DbClient = pg.PoolClient;
+import { createDatabasePool, type PoolType, type DbClient } from './db-pool';
+export { createDatabasePool, type PoolType, type DbClient };
+
+import { applyMigrations } from './migrations/runner';
+import { predictionIdFromClaimId } from './migrations/prediction-id';
+import { normalizeAuthorRole } from './author-side';
+import { normalizeExternalId } from './external-id';
+import { storedTopicFields, normalizeTopic } from './topic-taxonomy';
+import { toCanonicalTopicSynthesis, type TopicSynthesis } from './topic-synthesis';
 
 import type { SourceType, ContentCategory } from './types';
 import {
@@ -44,6 +49,7 @@ export interface Source {
 export interface Content {
   id?: number;
   sourceId: number;
+  /** Upstream GUID/link, normalized to VARCHAR(255) by ContentStore.upsert. */
   externalId: string;
   url?: string;
   title?: string;
@@ -51,6 +57,8 @@ export interface Content {
   contentHtml?: string;
   contentType?: string;
   author?: string;
+  /** Joined sources.identifier when selected via getRecent/getUnprocessed. */
+  sourceIdentifier?: string;
   publishedAt?: Date;
   fetchedAt?: Date;
   processedAt?: Date;  // Track when content was processed
@@ -71,6 +79,8 @@ export interface ExtractedClaim {
   claimText: string;
   claimType: string;
   topic: string;
+  /** Original nonblank source spelling when it differs from canonical topic. */
+  rawTopic?: string | null;
   stance: string;
   bullishness: number;
   confidence: number;
@@ -96,7 +106,7 @@ export interface SynthesisResult {
   id?: number;
   generatedAt: Date;
   lookbackDays: number;
-  syntheses: unknown[];
+  syntheses: TopicSynthesis[];
   hypeAssessment: unknown;
   digest?: unknown;
 }
@@ -109,6 +119,7 @@ export interface Prediction {
   confidence: number;
   timeframe: string;
   topic: string;
+  rawTopic?: string | null;
   madeAt: Date;
   verifiedAt?: Date;
   status?: string;
@@ -117,12 +128,8 @@ export interface Prediction {
 }
 
 // ============================================================================
-// POOL FACTORY & BASE STORE
+// BASE STORE
 // ============================================================================
-
-export function createDatabasePool(connectionString: string): PoolType {
-  return new Pool({ connectionString });
-}
 
 // ============================================================================
 // CROSS-PROCESS POSTGRESQL SESSION ADVISORY LOCKS
@@ -203,10 +210,11 @@ export async function withAdvisoryLock<T>(
 class BaseStore {
   protected pool: PoolType;
   private readonly ownsPool: boolean;
+  private closing: Promise<void> | null = null;
 
   constructor(connectionStringOrPool: string | PoolType) {
     if (typeof connectionStringOrPool === 'string') {
-      this.pool = new Pool({ connectionString: connectionStringOrPool });
+      this.pool = createDatabasePool(connectionStringOrPool);
       this.ownsPool = true;
     } else {
       this.pool = connectionStringOrPool;
@@ -238,11 +246,14 @@ class BaseStore {
 
   /**
    * Close the underlying pool if this store owns it.
+   * Idempotent; concurrent callers share one end().
    */
   async close(): Promise<void> {
-    if (this.ownsPool) {
-      await this.pool.end();
+    if (!this.ownsPool) return;
+    if (!this.closing) {
+      this.closing = Promise.resolve(this.pool.end()).then(() => undefined);
     }
+    await this.closing;
   }
 }
 
@@ -251,7 +262,13 @@ class BaseStore {
 // ============================================================================
 
 export class ContentStore extends BaseStore {
+  /**
+   * Final write boundary for content.external_id: trim, preserve <=255
+   * characters, or replace oversized identifiers with sha256:<hex>.
+   * Callers must apply their blank-id fallback before this method.
+   */
   async upsert(content: Content, client?: DbClient): Promise<number> {
+    const externalId = normalizeExternalId(content.externalId);
     const result = await this.queryOne<{ id: number }>(`
       INSERT INTO content (
         source_id, external_id, url, title, content_text, content_html,
@@ -266,7 +283,7 @@ export class ContentStore extends BaseStore {
       RETURNING id
     `, [
       content.sourceId,
-      content.externalId,
+      externalId,
       content.url,
       content.title,
       content.contentText,
@@ -292,7 +309,8 @@ export class ContentStore extends BaseStore {
     const params: unknown[] = [safeDays];
 
     let sql = `
-      SELECT c.*, s.type as source_type, s.author_name, s.category
+      SELECT c.*, s.type as source_type, s.author_name, s.category,
+             s.identifier as source_identifier
       FROM content c
       JOIN sources s ON c.source_id = s.id
       WHERE c.published_at > NOW() - make_interval(days => $1)
@@ -318,16 +336,23 @@ export class ContentStore extends BaseStore {
   }
 
   async getUnprocessed(days: number, limit = 100): Promise<Content[]> {
+    const MAX_UNPROCESSED_LIMIT = 500;
     const safeDays = Math.max(0, Math.floor(Number(days) || 0));
+    // Defense-in-depth: clamp independently of scheduler env validation.
+    const safeLimit = Math.min(
+      MAX_UNPROCESSED_LIMIT,
+      Math.max(1, Math.floor(Number(limit) || 100))
+    );
     return this.query<Content>(`
-      SELECT c.*, s.type as source_type, s.author_name, s.category
+      SELECT c.*, s.type as source_type, s.author_name, s.category,
+             s.identifier as source_identifier
       FROM content c
       JOIN sources s ON c.source_id = s.id
       WHERE c.published_at > NOW() - make_interval(days => $1)
         AND c.processed_at IS NULL
-      ORDER BY c.published_at DESC
+      ORDER BY c.published_at ASC, c.id ASC
       LIMIT $2
-    `, [safeDays, limit]);
+    `, [safeDays, safeLimit]);
   }
 
   async markProcessed(ids: number[], client?: DbClient): Promise<void> {
@@ -346,25 +371,32 @@ export class ContentStore extends BaseStore {
 export class ClaimStore extends BaseStore {
   async upsert(claim: EnrichedClaim, client?: DbClient): Promise<string> {
     const id = claim.id || this.generateId();
+    const stored = storedTopicFields(claim);
 
     await this.execute(`
       INSERT INTO extracted_claims (
-        id, content_id, claim_text, claim_type, topic, stance,
+        id, content_id, claim_text, claim_type, topic, raw_topic, stance,
         bullishness, confidence, timeframe, target_entity,
         evidence_provided, quoteworthiness, related_to, original_quote,
         author, author_category, source_url, extracted_at, metadata
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, NOW(), $18)
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, NOW(), $19)
       ON CONFLICT (id) DO UPDATE SET
         claim_text = EXCLUDED.claim_text,
+        topic = EXCLUDED.topic,
+        raw_topic = COALESCE(EXCLUDED.raw_topic, extracted_claims.raw_topic),
         bullishness = EXCLUDED.bullishness,
         confidence = EXCLUDED.confidence,
-        metadata = COALESCE(extracted_claims.metadata, '{}'::jsonb) || COALESCE(EXCLUDED.metadata, '{}'::jsonb)
+        metadata = COALESCE(extracted_claims.metadata, '{}'::jsonb) || COALESCE(EXCLUDED.metadata, '{}'::jsonb),
+        original_quote = COALESCE(NULLIF(btrim(extracted_claims.original_quote), ''), EXCLUDED.original_quote),
+        source_url = COALESCE(NULLIF(btrim(extracted_claims.source_url), ''), EXCLUDED.source_url),
+        author = COALESCE(NULLIF(btrim(extracted_claims.author), ''), EXCLUDED.author)
     `, [
       id,
       claim.contentId,
       claim.claimText,
       claim.claimType,
-      claim.topic,
+      stored.topic,
+      stored.rawTopic,
       claim.stance,
       claim.bullishness,
       claim.confidence,
@@ -375,7 +407,7 @@ export class ClaimStore extends BaseStore {
       claim.relatedTo,
       claim.originalQuote,
       claim.author,
-      claim.authorCategory,
+      normalizeAuthorRole(claim.authorCategory),
       claim.sourceUrl,
       JSON.stringify({
         relatedClaims: claim.relatedClaims,
@@ -386,6 +418,34 @@ export class ClaimStore extends BaseStore {
     // Store embedding if present
     if (claim.embedding && claim.embedding.length > 0) {
       await this.storeEmbedding(id, claim.claimText, claim.embedding, client);
+    }
+
+    if (claim.claimType === 'prediction') {
+      await this.execute(`
+        INSERT INTO predictions (
+          id, claim_id, text, author, confidence, timeframe,
+          topic, raw_topic, made_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        ON CONFLICT (claim_id) WHERE claim_id IS NOT NULL DO UPDATE SET
+          text = EXCLUDED.text,
+          author = EXCLUDED.author,
+          confidence = EXCLUDED.confidence,
+          timeframe = EXCLUDED.timeframe,
+          topic = EXCLUDED.topic,
+          raw_topic = COALESCE(EXCLUDED.raw_topic, predictions.raw_topic),
+          made_at = COALESCE(EXCLUDED.made_at, predictions.made_at),
+          updated_at = NOW()
+      `, [
+        predictionIdFromClaimId(id),
+        id,
+        claim.claimText,
+        claim.author ?? '',
+        claim.confidence,
+        claim.timeframe ?? '',
+        stored.topic,
+        stored.rawTopic,
+        claim.extractedAt ?? new Date(),
+      ], client);
     }
 
     return id;
@@ -408,7 +468,7 @@ export class ClaimStore extends BaseStore {
 
   async getByTopic(topic: string, days?: number): Promise<ExtractedClaim[]> {
     let sql = `SELECT * FROM extracted_claims WHERE topic = $1`;
-    const params: unknown[] = [topic];
+    const params: unknown[] = [normalizeTopic(topic)];
 
     if (days) {
       params.push(Math.max(0, Math.floor(Number(days) || 0)));
@@ -489,7 +549,7 @@ export class ClaimStore extends BaseStore {
 // ============================================================================
 
 export class SynthesisStore extends BaseStore {
-  async save(result: SynthesisResult): Promise<number> {
+  async save(result: Omit<SynthesisResult, 'syntheses'> & { syntheses: readonly unknown[] }): Promise<number> {
     const row = await this.queryOne<{ id: number }>(`
       INSERT INTO synthesis_results (
         generated_at, lookback_days, syntheses, hype_assessment, digest
@@ -498,7 +558,7 @@ export class SynthesisStore extends BaseStore {
     `, [
       result.generatedAt,
       result.lookbackDays,
-      JSON.stringify(result.syntheses),
+      JSON.stringify(result.syntheses.map((item) => toCanonicalTopicSynthesis(item))),
       JSON.stringify(result.hypeAssessment),
       result.digest ? JSON.stringify(result.digest) : null
     ]);
@@ -539,13 +599,22 @@ interface AccuracyStatsRow {
 export class PredictionTracker extends BaseStore {
   async record(prediction: Prediction): Promise<string> {
     const id = prediction.id || `pred_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+    const stored = storedTopicFields(prediction);
 
     await this.execute(`
       INSERT INTO predictions (
         id, claim_id, text, author, confidence, timeframe,
-        topic, made_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-      ON CONFLICT (id) DO NOTHING
+        topic, raw_topic, made_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+      ON CONFLICT (claim_id) WHERE claim_id IS NOT NULL DO UPDATE SET
+        text = EXCLUDED.text,
+        author = EXCLUDED.author,
+        confidence = EXCLUDED.confidence,
+        timeframe = EXCLUDED.timeframe,
+        topic = EXCLUDED.topic,
+        raw_topic = COALESCE(EXCLUDED.raw_topic, predictions.raw_topic),
+        made_at = COALESCE(EXCLUDED.made_at, predictions.made_at),
+        updated_at = NOW()
     `, [
       id,
       prediction.claimId,
@@ -553,13 +622,13 @@ export class PredictionTracker extends BaseStore {
       prediction.author,
       prediction.confidence,
       prediction.timeframe,
-      prediction.topic,
+      stored.topic,
+      stored.rawTopic,
       prediction.madeAt
     ]);
 
     return id;
   }
-
   async updateStatus(
     id: string,
     status: string,
@@ -609,10 +678,11 @@ export class PredictionTracker extends BaseStore {
     if (rule.next === 'unreviewed') {
       updated = await this.queryOne<{ id: string }>(
         `UPDATE predictions SET
-          status = NULL,
+          status = 'pending',
           accuracy_score = NULL,
           evidence = $2,
-          verified_at = NULL
+          verified_at = NULL,
+          updated_at = NOW()
         WHERE id = $1
           AND status IS NOT DISTINCT FROM $3
         RETURNING id`,
@@ -624,7 +694,8 @@ export class PredictionTracker extends BaseStore {
           status = $2,
           accuracy_score = $3,
           evidence = $4,
-          verified_at = NOW()
+          verified_at = NOW(),
+          updated_at = NOW()
         WHERE id = $1
           AND status IS NOT DISTINCT FROM $5
         RETURNING id`,
@@ -637,9 +708,10 @@ export class PredictionTracker extends BaseStore {
           status = $2,
           accuracy_score = $3,
           evidence = $4,
-          verified_at = NOW()
+          verified_at = NOW(),
+          updated_at = NOW()
         WHERE id = $1
-          AND (status IS NULL OR status = 'too-early')
+          AND (status IS NULL OR status IN ('pending', 'too-early'))
         RETURNING id`,
         [id, rule.next, accuracyScore, evidence]
       );
@@ -657,7 +729,7 @@ export class PredictionTracker extends BaseStore {
   async getPending(timeframe?: string): Promise<Prediction[]> {
     let sql = `
       SELECT * FROM predictions
-      WHERE status IS NULL OR status = 'too-early'
+      WHERE status IN ('pending', 'too-early')
     `;
 
     const params: unknown[] = [];
@@ -702,7 +774,7 @@ export class PredictionTracker extends BaseStore {
         COUNT(*) FILTER (WHERE status = 'verified') as verified,
         COUNT(*) FILTER (WHERE status = 'falsified') as falsified,
         COUNT(*) FILTER (WHERE status = 'partially-verified') as partially_verified,
-        COUNT(*) FILTER (WHERE status IS NULL OR status = 'too-early') as pending,
+        COUNT(*) FILTER (WHERE status IN ('pending', 'too-early')) as pending,
         AVG(accuracy_score) FILTER (WHERE accuracy_score IS NOT NULL) as avg_accuracy
       FROM predictions
       ${whereClause}
@@ -740,12 +812,12 @@ export class SourceStore extends BaseStore {
       INSERT INTO sources (
         type, identifier, author_name, category, tags,
         fetch_frequency_hours, is_active
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+      ) VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7, true))
       ON CONFLICT (type, identifier) DO UPDATE SET
         author_name = EXCLUDED.author_name,
         category = EXCLUDED.category,
         tags = EXCLUDED.tags,
-        is_active = EXCLUDED.is_active
+        is_active = COALESCE($7, sources.is_active)
       RETURNING id
     `, [
       source.type,
@@ -754,7 +826,7 @@ export class SourceStore extends BaseStore {
       source.category,
       source.tags,
       source.fetchFrequencyHours || 24,
-      source.isActive ?? true
+      source.isActive === undefined ? null : source.isActive
     ]);
 
     return row!.id;
@@ -810,7 +882,7 @@ export async function initializeDatabase(
     throw new Error(`Invalid embedding dimension: ${embeddingDimension}`);
   }
 
-  const pool = new Pool({ connectionString });
+  const pool = createDatabasePool(connectionString);
 
   try {
     // Create extensions
@@ -831,7 +903,7 @@ export async function initializeDatabase(
         created_at TIMESTAMPTZ DEFAULT NOW(),
         UNIQUE(type, identifier)
       );
-      
+
       CREATE TABLE IF NOT EXISTS content (
         id SERIAL PRIMARY KEY,
         source_id INT REFERENCES sources(id),
@@ -849,7 +921,7 @@ export async function initializeDatabase(
         metadata JSONB,
         UNIQUE(source_id, external_id)
       );
-      
+
       CREATE TABLE IF NOT EXISTS extracted_claims (
         id VARCHAR(100) PRIMARY KEY,
         content_id INT REFERENCES content(id),
@@ -871,7 +943,7 @@ export async function initializeDatabase(
         extracted_at TIMESTAMPTZ DEFAULT NOW(),
         metadata JSONB
       );
-      
+
       CREATE TABLE IF NOT EXISTS content_embeddings (
         id SERIAL PRIMARY KEY,
         content_id VARCHAR(100) NOT NULL,  -- stores the extracted_claims.id this embedding belongs to
@@ -880,7 +952,7 @@ export async function initializeDatabase(
         embedding vector(${dim}),  -- sized to the configured embedding provider
         UNIQUE(content_id, chunk_index)
       );
-      
+
       CREATE TABLE IF NOT EXISTS synthesis_results (
         id SERIAL PRIMARY KEY,
         generated_at TIMESTAMPTZ NOT NULL,
@@ -889,7 +961,7 @@ export async function initializeDatabase(
         hype_assessment JSONB,
         digest JSONB
       );
-      
+
       CREATE TABLE IF NOT EXISTS predictions (
         id VARCHAR(100) PRIMARY KEY,
         claim_id VARCHAR(100) REFERENCES extracted_claims(id),
@@ -900,11 +972,27 @@ export async function initializeDatabase(
         topic VARCHAR(100),
         made_at TIMESTAMPTZ NOT NULL,
         verified_at TIMESTAMPTZ,
-        status VARCHAR(50),
+        status VARCHAR(50) NOT NULL DEFAULT 'pending',
         accuracy_score FLOAT,
-        evidence TEXT
+        evidence TEXT,
+        due_at TIMESTAMPTZ,
+        next_observable TEXT,
+        next_question TEXT,
+        outcome_summary TEXT,
+        evidence_url TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        CONSTRAINT predictions_status_check CHECK (
+          status IN (
+            'pending',
+            'too-early',
+            'verified',
+            'falsified',
+            'partially-verified'
+          )
+        )
       );
-      
+
       -- Indexes
       CREATE INDEX IF NOT EXISTS idx_content_published ON content(published_at);
       CREATE INDEX IF NOT EXISTS idx_content_source ON content(source_id, published_at);
@@ -914,7 +1002,15 @@ export async function initializeDatabase(
       CREATE INDEX IF NOT EXISTS idx_claims_extracted ON extracted_claims(extracted_at);
       CREATE INDEX IF NOT EXISTS idx_predictions_status ON predictions(status);
       CREATE INDEX IF NOT EXISTS idx_predictions_author ON predictions(author);
+      CREATE INDEX IF NOT EXISTS idx_predictions_claim_id ON predictions(claim_id);
     `);
+
+    // NOTE: idx_predictions_due_at and the predictions_claim_id_unique partial
+    // unique index are intentionally NOT created here. Migrations 001/003 own
+    // them (001 creates idx_predictions_due_at; 003 creates the unique index
+    // after a fail-closed duplicate check). This bootstrap must therefore
+    // ALWAYS end with applyMigrations(pool) below — any future bootstrap-only
+    // path that skips applyMigrations would silently miss those indexes.
 
     // ivfflat supports up to 2000 dimensions. For larger embeddings (e.g.
     // OpenAI text-embedding-3-large at 3072) skip the ANN index; queries still
@@ -930,6 +1026,8 @@ export async function initializeDatabase(
         `skipping ANN index (exact search will be used).`
       );
     }
+
+    await applyMigrations(pool);
   } finally {
     await pool.end();
   }

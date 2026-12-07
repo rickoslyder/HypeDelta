@@ -3,8 +3,15 @@
  * AI Intelligence Scheduler
  *
  * Runs the fetch → process → synthesize pipeline on a schedule.
+ * Can be run as a background service or via cron.
+ *
+ * Import is side-effect free: the worker only starts when this file is the
+ * process entrypoint (see isMainModule guard at bottom).
+ *
  * Hardened with:
  * - Single shared PostgreSQL pool (released cleanly on stop)
+ * - Heartbeat lifecycle & fail-closed DB bootstrap + versioned migrations
+ * - Truthful pipeline_runs observability receipts & sanitized generic error logging
  * - Per-provider fetch concurrency (`activeFetchTypes`) + staggered initial offsets
  *   (prevents harmonic interval starvation across twitter/substack/youtube/blog/podcast)
  * - OperationCoordinator single-flight + conflict guards + serialized wait queue
@@ -12,16 +19,17 @@
  * - Optional PostgreSQL session advisory locks (`withAdvisoryLock`) when backed by a DB pool
  *   so cross-container worker + CLI `process`/`synthesize` runs serialize cleanly
  * - Unprocessed-only batch ingestion (`getUnprocessed`, preventing duplicate claims)
- * - DST-safe recursive weekly digest scheduling (`computeNextWeeklyRun`)
  * - Full timer tracking (all setTimeout & setInterval handles + lock waiters cleared on stop)
  */
 
 import { pathToFileURL } from 'node:url';
+import { join } from 'node:path';
 import { AIIntelOrchestrator, type BatchContentItem, type OrchestratorConfig } from './index';
 import { AIIntelFetcher } from './fetcher';
 import {
   SourceStore,
   ContentStore,
+  initializeDatabase,
   createDatabasePool,
   withAdvisoryLock,
   type PoolType,
@@ -32,10 +40,91 @@ import {
   type OperationId,
 } from './core/operation-coordinator';
 import { computeNextWeeklyRun, getIsoWeekNumber } from './core/pipeline-core';
+import {
+  startHeartbeat,
+  type HeartbeatHandle,
+  DEFAULT_HEARTBEAT_INTERVAL_MS,
+} from './worker-heartbeat';
+import { classifyPipelineError, sanitizeJsonbPayload } from './pipeline-error';
+import {
+  PipelineRunStore,
+  SourceFetchAttemptStore,
+  type PipelineRunRecordInput,
+  type SourceFetchAttemptInput,
+} from './pipeline-ledger';
+import { createProductionModelRuntime, productionModelEnv } from './model-runtime';
 
 // ============================================================================
 // CONFIGURATION
 // ============================================================================
+
+const DEFAULT_LOOKBACK_DAYS = 30;
+const DEFAULT_BATCH_LIMIT = 50;
+const MAX_BATCH_LIMIT = 500;
+const MAX_LOOKBACK_DAYS = 365;
+/** Bound only ledger record/close — task fn execution stays unbounded. */
+export const DEFAULT_LEDGER_RECORD_TIMEOUT_MS = 5_000;
+
+export interface ProcessingConfig {
+  lookbackDays: number;
+  batchLimit: number;
+}
+
+/**
+ * Conservative validated env configuration for processing selection.
+ * Malformed / zero / negative values fall back to defaults; excessive values clamp.
+ */
+export function resolveProcessingConfig(
+  env: NodeJS.ProcessEnv = process.env
+): ProcessingConfig {
+  const lookbackDays = parseBoundedInt(
+    env.PROCESS_LOOKBACK_DAYS,
+    DEFAULT_LOOKBACK_DAYS,
+    1,
+    MAX_LOOKBACK_DAYS
+  );
+  const batchLimit = parseBoundedInt(
+    env.PROCESS_BATCH_LIMIT,
+    DEFAULT_BATCH_LIMIT,
+    1,
+    MAX_BATCH_LIMIT
+  );
+  return { lookbackDays, batchLimit };
+}
+
+/**
+ * Initial fetch/process on start.
+ * Absent env → legacy default (run initial cycle).
+ * Exactly "false" → skip both initial fetch and initial process.
+ */
+export function shouldRunInitialCycle(
+  env: NodeJS.ProcessEnv = process.env
+): boolean {
+  return env.WORKER_RUN_INITIAL_CYCLE !== 'false';
+}
+
+/**
+ * Next future Sunday 09:00 local. Same calendar Sunday only when `now` is
+ * strictly before 09:00; at or after 09:00 on Sunday, returns seven days later.
+ */
+export function nextSundayDigestAt(now: Date = new Date()): Date {
+  return computeNextWeeklyRun(now, 0, 9).nextRunAt;
+}
+
+function parseBoundedInt(
+  raw: string | undefined,
+  fallback: number,
+  min: number,
+  max: number
+): number {
+  if (raw === undefined || raw === '') return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  const i = Math.floor(n);
+  if (i < min) return fallback;
+  if (i > max) return max;
+  return i;
+}
 
 export function loadSchedulerConfig(): OrchestratorConfig {
   return {
@@ -43,7 +132,6 @@ export function loadSchedulerConfig(): OrchestratorConfig {
     dbUrl: process.env.DATABASE_URL || 'postgresql://localhost/ai_intel',
     embeddingProvider: (process.env.EMBEDDING_PROVIDER || 'ollama') as 'ollama' | 'openai' | 'voyage',
     useSkills: process.env.USE_SKILLS !== 'false',
-    glmFallback: process.env.GLM_FALLBACK === 'true'
   };
 }
 
@@ -67,7 +155,7 @@ export const SCHEDULES = {
   synthesis: 24 * 60 * 60 * 1000,
 
   // Weekly digest - every Sunday
-  weeklyDigest: 7 * 24 * 60 * 60 * 1000
+  weeklyDigest: 7 * 24 * 60 * 60 * 1000,
 } as const;
 
 export interface ScheduleConfig {
@@ -79,19 +167,6 @@ export interface ScheduleConfig {
   readonly processing: number;
   readonly synthesis: number;
   readonly weeklyDigest: number;
-}
-
-export interface SchedulerDeps {
-  orchestrator?: Pick<AIIntelOrchestrator, 'initialize' | 'processBatch' | 'runSynthesis' | 'close'>;
-  fetcher?: Pick<AIIntelFetcher, 'fetchSources' | 'close'>;
-  sourceStore?: Pick<SourceStore, 'getDueForFetch' | 'getByType'>;
-  contentStore?: Pick<ContentStore, 'getUnprocessed'>;
-  coordinator?: OperationCoordinator;
-  now?: () => Date;
-  schedules?: ScheduleConfig;
-  synthesisWaitTimeoutMs?: number;
-  runInitialCycle?: boolean;
-  registerSignals?: boolean;
 }
 
 type DeferredOpKind = 'synthesis' | 'weekly-digest';
@@ -114,66 +189,310 @@ const FETCH_STAGGER_FRACTIONS: Readonly<Record<string, number>> = {
   podcast: 0.09,
 };
 
+type OrchestratorLike = Pick<AIIntelOrchestrator, 'initialize' | 'processBatch' | 'runSynthesis'> & {
+  close?: () => Promise<void>;
+};
+type FetcherLike = Pick<AIIntelFetcher, 'fetchSources'> & {
+  close?: () => Promise<void>;
+};
+type SourceStoreLike = Pick<SourceStore, 'getDueForFetch' | 'getByType'>;
+type ContentStoreLike = Pick<ContentStore, 'getUnprocessed'>;
+
+export interface SchedulerDeps {
+  orchestrator?: OrchestratorLike;
+  fetcher?: FetcherLike;
+  sourceStore?: SourceStoreLike;
+  contentStore?: ContentStoreLike;
+  coordinator?: OperationCoordinator;
+  schedules?: ScheduleConfig;
+  synthesisWaitTimeoutMs?: number;
+  registerSignals?: boolean;
+  /** When false (default for constructed instances in tests), start() is not auto-invoked. */
+  autoStart?: boolean;
+  processingConfig?: ProcessingConfig;
+  setIntervalFn?: typeof setInterval;
+  setTimeoutFn?: typeof setTimeout;
+  clearIntervalFn?: typeof clearInterval;
+  clearTimeoutFn?: typeof clearTimeout;
+  /** Override heartbeat file path (tests / non-container runs). */
+  heartbeatPath?: string;
+  /** Override heartbeat refresh interval. */
+  heartbeatIntervalMs?: number;
+  /** Override initial-cycle decision (defaults to shouldRunInitialCycle()). */
+  runInitialCycle?: boolean;
+  /**
+   * Injected pipeline_runs writer. Never constructed in the class constructor
+   * (avoids a real pg Pool in unit tests). Production entrypoint injects one.
+   */
+  pipelineRunStore?: {
+    record(input: PipelineRunRecordInput): Promise<unknown>;
+    close?: () => Promise<void>;
+  };
+  /**
+   * Injected source_fetch_attempts writer. Production entrypoint constructs one
+   * and passes it into the default fetcher. Never constructed in this class.
+   */
+  sourceFetchAttemptStore?: {
+    record(input: SourceFetchAttemptInput): Promise<number>;
+    close?: () => Promise<void>;
+  };
+  /**
+   * Injected model_attempts writer. Production entrypoint constructs one
+   * PostgresModelAttemptStore and injects it here and into the orchestrator.
+   */
+  modelAttemptStore?: {
+    record?(input: unknown): Promise<number>;
+    close?: () => Promise<void>;
+  };
+  /** Bound for pipelineRunStore.record and optional store.close (task fn stays unbounded). */
+  ledgerTimeoutMs?: number;
+  /** Injected process exit (tests); production entrypoint defaults to process.exit. */
+  exitFn?: (code?: number) => void;
+  /** Injected clock for receipts / duration_ms / scheduling. */
+  now?: () => Date;
+  /** Override weekly-digest write directory (tests inject a temp path). */
+  digestDir?: string;
+}
+
+export interface SchedulerTaskResult {
+  ok: boolean;
+  counts: Record<string, unknown>;
+  error?: unknown;
+}
+
+function isSchedulerTaskResult(value: unknown): value is SchedulerTaskResult {
+  if (value == null || typeof value !== 'object') return false;
+  const rec = value as { ok?: unknown; counts?: unknown };
+  return typeof rec.ok === 'boolean' && rec.counts != null && typeof rec.counts === 'object';
+}
+
+type FetchFailureLike = { source?: unknown; errorClass?: string };
+
+type FetchResultLike = {
+  successful: unknown[];
+  failed: FetchFailureLike[];
+  summary?: {
+    successEmpty: number;
+    successItems: number;
+    failed: number;
+    persistedRows: number;
+    failuresByClass: Partial<Record<string, number>>;
+    skippedCircuit: number;
+  };
+};
+
+function representativeClassifiedError(errorClass: string | undefined): unknown {
+  switch (errorClass) {
+    case 'dns':
+      return { code: 'ENOTFOUND' };
+    case 'timeout':
+      return { code: 'ETIMEDOUT' };
+    case 'rate_limit':
+      return { status: 429 };
+    case 'auth':
+      return { status: 401 };
+    case 'http_4xx':
+      return { status: 400 };
+    case 'http_5xx':
+      return { status: 500 };
+    case 'parse':
+      return { name: 'SyntaxError', message: 'invalid json' };
+    case 'database':
+      return { message: 'database' };
+    case 'provider':
+      return { message: 'provider' };
+    case 'internal':
+      return new Error('internal');
+    default:
+      return { message: errorClass || 'unknown' };
+  }
+}
+
+function toFetchTaskResult(results: FetchResultLike): SchedulerTaskResult {
+  const fetched = results.successful.length;
+  const failed = results.failed.length;
+  const summary = results.summary;
+  const counts: Record<string, unknown> = {
+    fetched,
+    failed,
+    persistedRows: summary?.persistedRows ?? 0,
+    successEmpty: summary?.successEmpty ?? 0,
+    successItems: summary?.successItems ?? 0,
+    skippedCircuit: summary?.skippedCircuit ?? 0,
+    failuresByClass: summary?.failuresByClass ?? {},
+  };
+  const ok = failed === 0 || fetched > 0;
+  return {
+    ok,
+    counts,
+    error: ok ? undefined : representativeClassifiedError(results.failed[0]?.errorClass),
+  };
+}
+
+function isOrchestratorConfig(value: unknown): value is OrchestratorConfig {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    typeof (value as { dbUrl?: unknown }).dbUrl === 'string' &&
+    typeof (value as { projectDir?: unknown }).projectDir === 'string'
+  );
+}
+
 // ============================================================================
 // SCHEDULER CLASS
 // ============================================================================
 
 export class AIIntelScheduler {
+  private readonly config: OrchestratorConfig;
   private readonly pool: PoolType | null;
-  private readonly orchestrator: Pick<AIIntelOrchestrator, 'initialize' | 'processBatch' | 'runSynthesis' | 'close'>;
-  private readonly fetcher: Pick<AIIntelFetcher, 'fetchSources' | 'close'>;
-  private readonly sourceStore: Pick<SourceStore, 'getDueForFetch' | 'getByType'>;
-  private readonly contentStore: Pick<ContentStore, 'getUnprocessed'>;
+  private readonly ownsPool: boolean;
+  private orchestrator: OrchestratorLike;
+  private fetcher: FetcherLike;
+  private sourceStore: SourceStoreLike;
+  private contentStore: ContentStoreLike;
   private readonly coordinator: OperationCoordinator;
   private readonly activeFetchTypes = new Set<string>();
-  private readonly intervals = new Map<string, NodeJS.Timeout>();
-  private readonly timeouts = new Map<string, NodeJS.Timeout>();
+  private timers: Map<string, NodeJS.Timeout> = new Map();
+  private readonly timeoutKeys = new Set<string>();
   private readonly lockWaiters: LockWaiter[] = [];
   private readonly queuedDeferredKinds = new Set<DeferredOpKind>();
   private readonly waitTimers = new Set<NodeJS.Timeout>();
-  private readonly now: () => Date;
+  private running: boolean = false;
+  private inFlight: Set<string> = new Set();
+  private processingConfig: ProcessingConfig;
   private readonly schedules: ScheduleConfig;
   private readonly synthesisWaitTimeoutMs: number;
-  private readonly runInitialCycle: boolean;
   private readonly registerSignals: boolean;
-  private running = false;
+  private setIntervalFn: typeof setInterval;
+  private setTimeoutFn: typeof setTimeout;
+  private clearIntervalFn: typeof clearInterval;
+  private clearTimeoutFn: typeof clearTimeout;
+  private heartbeatPath?: string;
+  private heartbeatIntervalMs: number;
+  private runInitialCycle: boolean;
+  private heartbeat: HeartbeatHandle | null = null;
+  private pipelineRunStore?: {
+    record(input: PipelineRunRecordInput): Promise<unknown>;
+    close?: () => Promise<void>;
+  };
+  private sourceFetchAttemptStore?: {
+    record(input: SourceFetchAttemptInput): Promise<number>;
+    close?: () => Promise<void>;
+  };
+  private modelAttemptStore?: {
+    record?(input: unknown): Promise<number>;
+    close?: () => Promise<void>;
+  };
+  private ledgerTimeoutMs: number;
+  private exitFn?: (code?: number) => void;
+  private stopPromise: Promise<void> | null = null;
+  private now: () => Date;
+  private digestDir: string;
 
-  constructor(config: OrchestratorConfig = loadSchedulerConfig(), deps: SchedulerDeps = {}) {
-    const needsPool = !deps.orchestrator || !deps.fetcher || !deps.sourceStore || !deps.contentStore;
-    this.pool = needsPool ? (config.pool ?? createDatabasePool(config.dbUrl)) : null;
+  constructor(deps?: SchedulerDeps);
+  constructor(config: OrchestratorConfig, deps?: SchedulerDeps);
+  constructor(
+    configOrDeps?: OrchestratorConfig | SchedulerDeps,
+    maybeDeps?: SchedulerDeps
+  ) {
+    let config: OrchestratorConfig;
+    let deps: SchedulerDeps;
+    if (isOrchestratorConfig(configOrDeps)) {
+      config = configOrDeps;
+      deps = maybeDeps ?? {};
+    } else {
+      config = loadSchedulerConfig();
+      deps = configOrDeps ?? {};
+    }
+
+    this.config = config;
+    const needsPool =
+      !deps.orchestrator || !deps.fetcher || !deps.sourceStore || !deps.contentStore;
+    if (needsPool) {
+      if (config.pool) {
+        this.pool = config.pool;
+        this.ownsPool = false;
+      } else {
+        this.pool = createDatabasePool(config.dbUrl);
+        this.ownsPool = true;
+      }
+    } else {
+      this.pool = config.pool ?? null;
+      this.ownsPool = false;
+    }
 
     const poolConfig = this.pool ? { ...config, pool: this.pool } : config;
     this.orchestrator = deps.orchestrator ?? new AIIntelOrchestrator(poolConfig);
-    this.fetcher = deps.fetcher ?? new AIIntelFetcher({ dbUrl: config.dbUrl, pool: this.pool ?? undefined });
-    this.sourceStore = deps.sourceStore ?? new SourceStore(this.pool!);
-    this.contentStore = deps.contentStore ?? new ContentStore(this.pool!);
+    this.fetcher =
+      deps.fetcher ??
+      new AIIntelFetcher({
+        dbUrl: config.dbUrl,
+        pool: this.pool ?? undefined,
+        sourceFetchAttemptStore: deps.sourceFetchAttemptStore,
+      });
+    this.sourceStore = deps.sourceStore ?? new SourceStore(this.pool ?? config.dbUrl);
+    this.contentStore = deps.contentStore ?? new ContentStore(this.pool ?? config.dbUrl);
     this.coordinator = deps.coordinator ?? new OperationCoordinator();
-    this.now = deps.now ?? (() => new Date());
+    this.processingConfig = deps.processingConfig ?? resolveProcessingConfig();
     this.schedules = deps.schedules ?? SCHEDULES;
     this.synthesisWaitTimeoutMs = deps.synthesisWaitTimeoutMs ?? DEFAULT_SYNTHESIS_WAIT_TIMEOUT_MS;
-    this.runInitialCycle = deps.runInitialCycle ?? true;
     this.registerSignals = deps.registerSignals ?? false;
+    this.setIntervalFn = deps.setIntervalFn ?? setInterval;
+    this.setTimeoutFn = deps.setTimeoutFn ?? setTimeout;
+    this.clearIntervalFn = deps.clearIntervalFn ?? clearInterval;
+    this.clearTimeoutFn = deps.clearTimeoutFn ?? clearTimeout;
+    this.heartbeatPath = deps.heartbeatPath;
+    this.heartbeatIntervalMs = deps.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
+    this.runInitialCycle = deps.runInitialCycle ?? shouldRunInitialCycle();
+    this.pipelineRunStore = deps.pipelineRunStore;
+    this.sourceFetchAttemptStore = deps.sourceFetchAttemptStore;
+    this.modelAttemptStore = deps.modelAttemptStore;
+    this.ledgerTimeoutMs = deps.ledgerTimeoutMs ?? DEFAULT_LEDGER_RECORD_TIMEOUT_MS;
+    this.exitFn =
+      deps.exitFn ??
+      (this.registerSignals
+        ? (code?: number) => {
+            process.exit(code ?? 0);
+          }
+        : undefined);
+    this.now = deps.now ?? (() => new Date());
+    this.digestDir = deps.digestDir ?? 'data/digests';
   }
 
   async start(): Promise<void> {
     if (this.running) return;
     console.log('🚀 AI Intelligence Scheduler starting...');
 
-    await this.orchestrator.initialize();
+    const startedAt = this.now();
+    // Immediate starting heartbeat before any initial work (incl. initialize / fetch).
+    this.heartbeat = startHeartbeat({
+      path: this.heartbeatPath,
+      intervalMs: this.heartbeatIntervalMs,
+      setIntervalFn: this.setIntervalFn,
+      clearIntervalFn: this.clearIntervalFn,
+      now: this.now,
+    });
 
-    this.running = true;
+    try {
+      // Bootstrap + versioned migrations before any store query.
+      await initializeDatabase(this.config.dbUrl);
 
-    // Run initial fetch and process BEFORE starting recurring intervals so the
-    // startup cycle cannot collide with the first scheduled tick.
-    if (this.runInitialCycle) {
-      console.log('📥 Running initial fetch cycle...');
-      await this.runAllFetches();
-
-      console.log('⚙️  Running initial processing...');
-      await this.runProcessing();
+      // Initialize orchestrator (creates skills/agents)
+      await this.orchestrator.initialize();
+    } catch (err) {
+      this.heartbeat.markFailed(classifyPipelineError(err));
+      await this.recordPipelineRun({
+        taskName: 'startup',
+        startedAt,
+        finishedAt: this.now(),
+        ok: false,
+        error: err,
+      });
+      throw err;
     }
 
-    if (!this.running) return;
+    this.heartbeat.markRunning();
+    this.running = true;
 
     // Schedule all recurring tasks with staggered per-provider offsets
     this.scheduleFetch('twitter', this.schedules.twitter, FETCH_STAGGER_FRACTIONS.twitter);
@@ -185,11 +504,22 @@ export class AIIntelScheduler {
     this.scheduleSynthesis();
     this.scheduleWeeklyDigest();
 
+    if (this.runInitialCycle) {
+      // Run initial fetch and process (errors isolated — keep worker alive)
+      console.log('📥 Running initial fetch cycle...');
+      await this.runTask('fetch-all', () => this.runAllFetches());
+
+      console.log('⚙️  Running initial processing...');
+      await this.runTask('processing', () => this.runProcessing());
+    } else {
+      console.log('Skipping initial fetch/process (WORKER_RUN_INITIAL_CYCLE=false)');
+    }
+
     console.log('✅ Scheduler running. Press Ctrl+C to stop.');
 
     if (this.registerSignals) {
       const handleShutdown = () => {
-        void this.stop().finally(() => process.exit(0));
+        void this.stop();
       };
       process.once('SIGINT', handleShutdown);
       process.once('SIGTERM', handleShutdown);
@@ -197,23 +527,33 @@ export class AIIntelScheduler {
   }
 
   async stop(): Promise<void> {
+    if (this.stopPromise) return this.stopPromise;
+    this.stopPromise = this.stopOnce();
+    return this.stopPromise;
+  }
+
+  private async stopOnce(): Promise<void> {
     console.log('\n🛑 Stopping scheduler...');
     this.running = false;
 
-    for (const [name, timer] of this.intervals) {
-      clearInterval(timer);
-      console.log(`  ⏹  Stopped interval: ${name}`);
+    if (this.heartbeat) {
+      this.heartbeat.stop();
+      this.heartbeat = null;
     }
-    this.intervals.clear();
 
-    for (const [name, timer] of this.timeouts) {
-      clearTimeout(timer);
-      console.log(`  ⏹  Stopped timeout: ${name}`);
+    for (const [name, timer] of this.timers) {
+      if (this.timeoutKeys.has(name) || name.endsWith('-initial') || name.includes('timeout')) {
+        this.clearTimeoutFn(timer);
+      } else {
+        this.clearIntervalFn(timer);
+      }
+      console.log(`  ⏹  Stopped: ${name}`);
     }
-    this.timeouts.clear();
+    this.timers.clear();
+    this.timeoutKeys.clear();
 
     for (const timer of this.waitTimers) {
-      clearTimeout(timer);
+      this.clearTimeoutFn(timer);
     }
     this.waitTimers.clear();
 
@@ -223,9 +563,139 @@ export class AIIntelScheduler {
     }
     this.queuedDeferredKinds.clear();
 
-    if (this.pool) {
-      await this.pool.end();
+    await Promise.all([
+      this.safeCloseStore(this.pipelineRunStore),
+      this.safeCloseStore(this.sourceFetchAttemptStore),
+      this.safeCloseStore(this.modelAttemptStore),
+      this.ownsPool && this.pool ? this.safeCloseStore({ close: () => this.pool!.end() }) : Promise.resolve(),
+    ]);
+
+    if (this.exitFn) {
+      this.exitFn(0);
     }
+  }
+
+  private async safeCloseStore(store?: { close?: () => Promise<void> }): Promise<void> {
+    if (store && typeof store.close === 'function') {
+      try {
+        // Bound wait only — does not cancel the underlying close/PG promise.
+        await this.withLedgerTimeout(store.close());
+      } catch {
+        console.error('Scheduler store close failed');
+      }
+    }
+  }
+
+  // ============================================================================
+  // TASK GUARD — overlap skip + generic error isolation
+  // ============================================================================
+
+  /**
+   * Run a named scheduled task with single-flight protection and bounded errors.
+   * A second tick while the same name is in flight is skipped (not queued).
+   * Failures log a generic message (no env/prompt/content/token leakage) and
+   * do not kill the worker. Every executed run records exactly one pipeline_runs
+   * receipt and emits one bounded completion JSON line.
+   */
+  async runTask(
+    name: string,
+    fn: () => Promise<SchedulerTaskResult | Record<string, unknown> | void | null>,
+  ): Promise<void> {
+    if (this.inFlight.has(name)) {
+      console.log(`  ⏭  Skipping ${name}: previous run still in flight`);
+      return;
+    }
+
+    this.inFlight.add(name);
+    const startedAt = this.now();
+    let ok = true;
+    let error: unknown;
+    let counts: Record<string, unknown> = {};
+    try {
+      const result = await fn();
+      if (isSchedulerTaskResult(result)) {
+        ok = result.ok;
+        counts = result.counts;
+        error = result.error;
+      } else if (result && typeof result === 'object') {
+        counts = result;
+      }
+      if (ok) {
+        this.heartbeat?.recordSuccess(name);
+      } else {
+        this.heartbeat?.recordFailure(name, classifyPipelineError(error));
+        console.error(`Scheduler task failed: ${name}`);
+      }
+    } catch (err) {
+      ok = false;
+      error = err;
+      this.heartbeat?.recordFailure(name, classifyPipelineError(err));
+      // Generic bounded error — never echo raw exception text (may contain
+      // secrets, prompts, content bodies, DB URLs, tokens).
+      console.error(`Scheduler task failed: ${name}`);
+    } finally {
+      this.inFlight.delete(name);
+    }
+    const finishedAt = this.now();
+    this.emitCompletionLine(name, ok, error, startedAt, finishedAt, counts);
+    await this.recordPipelineRun({
+      taskName: name,
+      startedAt,
+      finishedAt,
+      ok,
+      error: ok ? undefined : error,
+      counts,
+    });
+  }
+
+  /**
+   * Bound wait for ledger record/close. Does not cancel the underlying
+   * Postgres promise; late settle is ignored after timeout. Timeout handles
+   * are not added to `this.timers`.
+   */
+  private withLedgerTimeout<T>(promise: Promise<T>): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const timer = this.setTimeoutFn(() => {
+        reject(new Error('ledger timeout'));
+      }, this.ledgerTimeoutMs);
+      promise.then(
+        (value) => {
+          this.clearTimeoutFn(timer);
+          resolve(value);
+        },
+        (err: unknown) => {
+          this.clearTimeoutFn(timer);
+          reject(err);
+        },
+      );
+    });
+  }
+
+  private async recordPipelineRun(input: PipelineRunRecordInput): Promise<void> {
+    if (!this.pipelineRunStore) return;
+    try {
+      await this.withLedgerTimeout(this.pipelineRunStore.record(input));
+    } catch {
+      console.error('Scheduler ledger write failed');
+    }
+  }
+
+  private emitCompletionLine(
+    task: string,
+    ok: boolean,
+    error: unknown,
+    startedAt: Date,
+    finishedAt: Date,
+    counts: Record<string, unknown>,
+  ): void {
+    const payload = {
+      task,
+      ok,
+      error_class: ok ? null : classifyPipelineError(error),
+      duration_ms: Math.max(0, finishedAt.getTime() - startedAt.getTime()),
+      counts: sanitizeJsonbPayload(counts),
+    };
+    console.log(JSON.stringify(payload));
   }
 
   // ============================================================================
@@ -235,9 +705,7 @@ export class AIIntelScheduler {
   private scheduleFetch(sourceType: string, interval: number, offsetFraction = 0): void {
     const triggerFetch = () => {
       if (!this.running) return;
-      void this.runFetch(sourceType).catch((err) => {
-        console.error(`Scheduled fetch (${sourceType}) failed:`, err);
-      });
+      void this.runTask(`fetch-${sourceType}`, () => this.runFetch(sourceType));
     };
 
     const offsetMs =
@@ -248,73 +716,80 @@ export class AIIntelScheduler {
     if (offsetMs > 0) {
       const firstDelay = Math.max(1, interval - offsetMs);
       const initialKey = `fetch-${sourceType}-initial`;
-      const initialTimer = setTimeout(() => {
-        this.timeouts.delete(initialKey);
+      const initialTimer = this.setTimeoutFn(() => {
+        this.timers.delete(initialKey);
+        this.timeoutKeys.delete(initialKey);
         if (!this.running) return;
 
         triggerFetch();
 
-        const recurringTimer = setInterval(triggerFetch, interval);
-        this.intervals.set(`fetch-${sourceType}`, recurringTimer);
+        const recurringTimer = this.setIntervalFn(triggerFetch, interval);
+        this.timers.set(`fetch-${sourceType}`, recurringTimer);
       }, firstDelay);
 
-      this.timeouts.set(initialKey, initialTimer);
+      this.timers.set(initialKey, initialTimer);
+      this.timeoutKeys.add(initialKey);
       console.log(
         `  📅 Scheduled: ${sourceType} fetch every ${interval / 1000 / 60} minutes (first in ${(firstDelay / 1000 / 60).toFixed(1)} min)`
       );
       return;
     }
 
-    const timer = setInterval(triggerFetch, interval);
-    this.intervals.set(`fetch-${sourceType}`, timer);
+    const timer = this.setIntervalFn(triggerFetch, interval);
+    this.timers.set(`fetch-${sourceType}`, timer);
     console.log(`  📅 Scheduled: ${sourceType} fetch every ${interval / 1000 / 60} minutes`);
   }
 
   private scheduleProcessing(): void {
-    const timer = setInterval(() => {
+    const timer = this.setIntervalFn(() => {
       if (!this.running) return;
-      void this.runProcessing().catch((err) => {
-        console.error('Scheduled processing failed:', err);
-      });
+      void this.runTask('processing', () => this.runProcessing());
     }, this.schedules.processing);
 
-    this.intervals.set('processing', timer);
+    this.timers.set('processing', timer);
     console.log(`  📅 Scheduled: processing every ${this.schedules.processing / 1000 / 60} minutes`);
   }
 
   private scheduleSynthesis(): void {
-    const timer = setInterval(() => {
+    const timer = this.setIntervalFn(() => {
       if (!this.running) return;
-      void this.runSynthesis().catch((err) => {
-        console.error('Scheduled synthesis failed:', err);
-      });
+      void this.runTask('synthesis', () => this.runSynthesis());
     }, this.schedules.synthesis);
 
-    this.intervals.set('synthesis', timer);
-    console.log(`  📅 Scheduled: synthesis every ${this.schedules.synthesis / 1000 / 60 / 60} hours`);
+    this.timers.set('synthesis', timer);
+    console.log(
+      `  📅 Scheduled: synthesis every ${this.schedules.synthesis / 1000 / 60 / 60} hours`
+    );
   }
 
-  private scheduleWeeklyDigest(referenceNow?: Date): void {
+  private scheduleWeeklyDigest(): void {
     const now = this.now();
-    const { nextRunAt } = computeNextWeeklyRun(referenceNow ?? now, 0, 9);
-    const delayMs = Math.max(1, nextRunAt.getTime() - now.getTime());
+    const nextSunday = nextSundayDigestAt(now);
+    const msUntilNextSunday = Math.max(1, nextSunday.getTime() - now.getTime());
 
-    const timer = setTimeout(() => {
-      this.timeouts.delete('weekly-digest');
+    // Retain the initial timeout handle so stop() can clear it before first fire.
+    const initialTimeout = this.setTimeoutFn(() => {
+      // Drop the one-shot handle once it has fired.
+      this.timers.delete('weekly-digest-initial');
+      this.timeoutKeys.delete('weekly-digest-initial');
+
+      // Install the recurring interval regardless of the first-run outcome.
+      if (!this.timers.has('weekly-digest')) {
+        const timer = this.setIntervalFn(() => {
+          if (!this.running) return;
+          void this.runTask('weekly-digest', () => this.runWeeklyDigest());
+        }, this.schedules.weeklyDigest);
+        this.timers.set('weekly-digest', timer);
+      }
+
       if (!this.running) return;
+      void this.runTask('weekly-digest', () => this.runWeeklyDigest());
+    }, msUntilNextSunday);
 
-      void this.runWeeklyDigest().catch((err) => {
-        console.error('Scheduled weekly digest failed:', err);
-      });
+    this.timers.set('weekly-digest-initial', initialTimeout);
+    this.timeoutKeys.add('weekly-digest-initial');
 
-      // Recompute next Sunday 09:00 local time on every firing so DST changes
-      // never cause 1-hour drift (and use max(now, nextRunAt) to avoid 1ms jitter double-fires).
-      const nextReference = new Date(Math.max(this.now().getTime(), nextRunAt.getTime()));
-      this.scheduleWeeklyDigest(nextReference);
-    }, delayMs);
-
-    this.timeouts.set('weekly-digest', timer);
-    console.log(`  📅 Scheduled: weekly digest (next: ${nextRunAt.toISOString()})`);
+    console.log(`  📅 Scheduled: weekly digest (next: ${nextSunday.toISOString()})`);
   }
 
   // ============================================================================
@@ -337,7 +812,7 @@ export class AIIntelScheduler {
         if (settled) return;
         settled = true;
         if (timer) {
-          clearTimeout(timer);
+          this.clearTimeoutFn(timer);
           this.waitTimers.delete(timer);
         }
         const idx = this.lockWaiters.indexOf(waiter);
@@ -354,7 +829,7 @@ export class AIIntelScheduler {
       };
 
       this.lockWaiters.push(waiter);
-      timer = setTimeout(() => finish(true), retryDelayMs);
+      timer = this.setTimeoutFn(() => finish(true), retryDelayMs);
       this.waitTimers.add(timer);
     });
   }
@@ -394,7 +869,9 @@ export class AIIntelScheduler {
 
     if (!acquired.acquired) {
       if (this.queuedDeferredKinds.has(kind)) {
-        console.log(`  ⏭  Skipping duplicate queued ${kind}: already waiting for active operation`);
+        console.log(
+          `  ⏭  Skipping duplicate queued ${kind}: already waiting for active operation`
+        );
         return null;
       }
 
@@ -404,7 +881,10 @@ export class AIIntelScheduler {
       this.queuedDeferredKinds.add(kind);
 
       const deadlineMs = this.now().getTime() + this.synthesisWaitTimeoutMs;
-      const retryIntervalMs = Math.max(10, Math.min(5000, Math.floor(this.schedules.processing / 4)));
+      const retryIntervalMs = Math.max(
+        10,
+        Math.min(5000, Math.floor(this.schedules.processing / 4))
+      );
 
       try {
         while (!acquired.acquired) {
@@ -414,7 +894,10 @@ export class AIIntelScheduler {
             return null;
           }
 
-          const shouldRetry = await this.waitForLockRelease(kind, Math.min(retryIntervalMs, remainingMs));
+          const shouldRetry = await this.waitForLockRelease(
+            kind,
+            Math.min(retryIntervalMs, remainingMs)
+          );
           if (!shouldRetry) {
             return null;
           }
@@ -444,21 +927,23 @@ export class AIIntelScheduler {
     }
     const result = await withAdvisoryLock(this.pool, lockName, fn, { wait });
     if (!result.acquired) {
-      console.log(`  ⏭  Skipping operation: PostgreSQL advisory lock '${lockName}' held by another process`);
+      console.log(
+        `  ⏭  Skipping operation: PostgreSQL advisory lock '${lockName}' held by another process`
+      );
       return null;
     }
     return result.value ?? null;
   }
 
-  async runAllFetches(): Promise<void> {
+  async runAllFetches(): Promise<SchedulerTaskResult> {
     if (this.activeFetchTypes.size > 0) {
       console.log(
         `  ⏭  Skipping full fetch sweep: per-provider fetch(es) active (${Array.from(this.activeFetchTypes).join(', ')})`
       );
-      return;
+      return { ok: true, counts: { skipped: true } };
     }
 
-    await this.withOperationLock('fetch', async () => {
+    const res = await this.withOperationLock('fetch', async () => {
       const sources = await this.sourceStore.getDueForFetch();
       console.log(`📡 Fetching ${sources.length} due sources...`);
 
@@ -466,18 +951,30 @@ export class AIIntelScheduler {
 
       console.log(`  ✓ Fetched: ${results.successful.length}`);
       if (results.failed.length > 0) {
+        // Bounded counts + safe source id only — never raw provider/network error
+        // strings (may embed URLs, tokens, or response bodies).
         console.log(`  ✗ Failed: ${results.failed.length}`);
-        results.failed.forEach(f => console.log(`    - ${f.source}: ${f.error}`));
+        for (const f of results.failed) {
+          const sourceId =
+            typeof f.source === 'string'
+              ? f.source
+              : String((f as { source?: unknown }).source ?? 'unknown');
+          const safeSource = sourceId.replace(/https?:\/\/\S+/gi, '[url]').slice(0, 80);
+          console.log(`    - ${safeSource}`);
+        }
       }
+      return toFetchTaskResult(results);
     });
+
+    return res ?? { ok: true, counts: { skipped: true } };
   }
 
-  async runFetch(sourceType: string): Promise<void> {
+  async runFetch(sourceType: string): Promise<SchedulerTaskResult> {
     // Per-provider concurrency guard: never drop one provider (e.g. youtube or podcast)
     // because a different provider (e.g. substack or twitter) is fetching.
     if (this.activeFetchTypes.has(sourceType)) {
       console.log(`  ⏭  Skipping ${sourceType} fetch: previous run still in progress`);
-      return;
+      return { ok: true, counts: { skipped: true } };
     }
 
     // Still respect conflicting non-provider operations (e.g. exclusive `pipeline` or full `fetch` sweep).
@@ -488,7 +985,7 @@ export class AIIntelScheduler {
       console.log(
         `  ⏭  Skipping ${sourceType} fetch: conflicting operation(s) active (${conflicting.join(', ')})`
       );
-      return;
+      return { ok: true, counts: { skipped: true } };
     }
 
     this.activeFetchTypes.add(sourceType);
@@ -498,78 +995,105 @@ export class AIIntelScheduler {
       const sources = await this.sourceStore.getByType(sourceType);
       const results = await this.fetcher.fetchSources(sources);
 
-      console.log(`  ✓ ${sourceType}: ${results.successful.length} fetched, ${results.failed.length} failed`);
+      console.log(
+        `  ✓ ${sourceType}: ${results.successful.length} fetched, ${results.failed.length} failed`
+      );
+      return toFetchTaskResult(results);
     } finally {
       this.activeFetchTypes.delete(sourceType);
     }
   }
 
-  async runProcessing(): Promise<void> {
-    await this.withOperationLock('process', async () => {
-      await this.runWithOptionalPgAdvisoryLock('processSynthesize', false, async () => {
-        console.log(`⚙️  [${this.now().toISOString()}] Processing unprocessed content...`);
+  async runProcessing(): Promise<Record<string, number>> {
+    const res = await this.withOperationLock('process', async () => {
+      return this.runWithOptionalPgAdvisoryLock('processSynthesize', false, async () => {
+        console.log(`⚙️  [${this.now().toISOString()}] Processing content...`);
 
-        // Fetch ONLY unprocessed content (prevents re-extracting duplicate claims every cycle)
-        const content = await this.contentStore.getUnprocessed(1);
+        const { lookbackDays, batchLimit } = this.processingConfig;
+        const content = await this.contentStore.getUnprocessed(lookbackDays, batchLimit);
 
         if (content.length === 0) {
-          console.log('  ℹ️  No new unprocessed content to process');
-          return;
+          console.log('  ℹ️  No new content to process');
+          return { processed: 0, relevant: 0, claimsExtracted: 0 };
         }
 
-        const result = await this.orchestrator.processBatch(content as unknown as BatchContentItem[]);
+        const result = await this.orchestrator.processBatch(
+          content as unknown as BatchContentItem[]
+        );
 
-        console.log(`  ✓ Processed: ${result.processed}, Relevant: ${result.relevant}, Claims: ${result.claimsExtracted}`);
+        console.log(
+          `  ✓ Processed: ${result.processed}, Relevant: ${result.relevant}, Claims: ${result.claimsExtracted}`
+        );
+        return {
+          processed: result.processed,
+          relevant: result.relevant,
+          claimsExtracted: result.claimsExtracted,
+        };
       });
     });
+
+    return res ?? { processed: 0, relevant: 0, claimsExtracted: 0 };
   }
 
-  async runSynthesis(): Promise<void> {
-    await this.withSerializedOperationLock('synthesize', 'synthesis', async () => {
-      await this.runWithOptionalPgAdvisoryLock('processSynthesize', true, async () => {
+  async runSynthesis(): Promise<Record<string, number>> {
+    const res = await this.withSerializedOperationLock('synthesize', 'synthesis', async () => {
+      return this.runWithOptionalPgAdvisoryLock('processSynthesize', true, async () => {
         console.log(`🔬 [${this.now().toISOString()}] Running synthesis...`);
 
         const result = await this.orchestrator.runSynthesis({
           lookbackDays: 7,
-          generateDigest: false
+          generateDigest: false,
         });
 
         console.log(`  ✓ Synthesized ${result.syntheses.length} topics`);
+        return { topics: result.syntheses.length };
       });
     });
+
+    return res ?? { topics: 0 };
   }
 
-  async runWeeklyDigest(): Promise<void> {
-    await this.withSerializedOperationLock('synthesize', 'weekly-digest', async () => {
-      await this.runWithOptionalPgAdvisoryLock('processSynthesize', true, async () => {
+  async runWeeklyDigest(): Promise<Record<string, unknown>> {
+    const res = await this.withSerializedOperationLock('synthesize', 'weekly-digest', async () => {
+      return this.runWithOptionalPgAdvisoryLock('processSynthesize', true, async () => {
         console.log(`📝 [${this.now().toISOString()}] Generating weekly digest...`);
 
         const result = await this.orchestrator.runSynthesis({
           lookbackDays: 7,
-          generateDigest: true
+          generateDigest: true,
         });
 
         if (result.digest) {
+          // Save digest to file (injectable dir so tests never write into the repo)
           const fs = await import('node:fs/promises');
           const now = this.now();
           const weekNumber = getIsoWeekNumber(now);
-          const filename = `data/digests/${now.getFullYear()}-W${weekNumber}.md`;
+          const filename = join(this.digestDir, `${now.getFullYear()}-W${weekNumber}.md`);
+          const digestContent =
+            typeof result.digest === 'string' ? result.digest : JSON.stringify(result.digest);
 
-          await fs.mkdir('data/digests', { recursive: true });
-          await fs.writeFile(filename, result.digest);
+          await fs.mkdir(this.digestDir, { recursive: true });
+          await fs.writeFile(filename, digestContent);
 
           console.log(`  ✓ Digest saved to ${filename}`);
         }
+
+        return {
+          topics: result.syntheses.length,
+          digestWritten: Boolean(result.digest),
+        };
       });
     });
+
+    return res ?? { topics: 0, digestWritten: false };
   }
 }
 
 // ============================================================================
-// CLI ENTRYPOINT (GUARDED SO IMPORTS HAVE ZERO SIDE EFFECTS)
+// RUN (entrypoint only — import is side-effect free)
 // ============================================================================
 
-function isDirectCliInvocation(): boolean {
+function isMainModule(): boolean {
   const entry = process.argv[1];
   if (!entry) return false;
   try {
@@ -579,10 +1103,37 @@ function isDirectCliInvocation(): boolean {
   }
 }
 
-if (isDirectCliInvocation()) {
-  const scheduler = new AIIntelScheduler(loadSchedulerConfig(), { registerSignals: true });
-  scheduler.start().catch(err => {
-    console.error('Fatal error:', err);
-    process.exit(1);
+if (isMainModule()) {
+  const baseConfig = loadSchedulerConfig();
+  const pool = createDatabasePool(baseConfig.dbUrl);
+  const runtime = createProductionModelRuntime({
+    env: productionModelEnv(process.env),
+    dbUrl: baseConfig.dbUrl,
+  });
+  const attemptStore = new SourceFetchAttemptStore(baseConfig.dbUrl);
+  const scheduler = new AIIntelScheduler(
+    { ...baseConfig, pool },
+    {
+      orchestrator: new AIIntelOrchestrator({
+        ...baseConfig,
+        pool,
+        agent: runtime.agent,
+        modelAttemptStore: runtime.store,
+      }),
+      pipelineRunStore: new PipelineRunStore(baseConfig.dbUrl),
+      sourceFetchAttemptStore: attemptStore,
+      modelAttemptStore: runtime.store,
+      registerSignals: true,
+    }
+  );
+  scheduler.start().catch((err) => {
+    console.error('Fatal error during scheduler startup');
+    // Startup/init failure remains fatal; still avoid dumping raw secrets.
+    if (err instanceof Error && err.stack) {
+      // Keep stack frames only (no message that might embed config).
+      const frames = err.stack.split('\n').slice(1, 8).join('\n');
+      if (frames) console.error(frames);
+    }
+    void pool.end().finally(() => process.exit(1));
   });
 }

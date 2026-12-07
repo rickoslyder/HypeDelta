@@ -20,7 +20,7 @@ function LoginForm() {
   const [password, setPassword] = useState("");
   const initialError =
     searchParams.get("error") === "not-configured"
-      ? "Admin access is not configured. Set ADMIN_PASSWORD to enable login."
+      ? "Admin access is not configured. Set ADMIN_PASSWORD and ADMIN_SESSION_SECRET to enable login."
       : null;
   const [state, dispatch] = useReducer(loginReducer, initialError, createInitialLoginState);
   const controllerRef = useRef<AbortController | null>(null);
@@ -68,7 +68,10 @@ function LoginForm() {
         dispatch({
           type: "SUBMIT_ERROR",
           requestId,
-          error: mapLoginHttpError(parsed.status, parsed.error),
+          error:
+            response.status === 503
+              ? "Admin access is not configured. Set ADMIN_PASSWORD and ADMIN_SESSION_SECRET to enable login."
+              : mapLoginHttpError(parsed.status, parsed.error),
         });
       }
     } catch (error) {

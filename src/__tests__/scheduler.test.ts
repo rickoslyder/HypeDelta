@@ -1,311 +1,466 @@
 /**
- * Scheduler Tests (Fake Timers — Zero Real-Time Sleeps)
- *
- * Verifies:
- * - Single-flight conflict protection & serialized wait queue for synthesis/weekly digest
- * - Per-provider fetch concurrency & staggered harmonic intervals (zero starvation across
- *   twitter, substack, youtube, blog, podcast, process, and synthesize)
- * - Uses `getUnprocessed` (never re-processes already processed content via `getRecent`)
- * - Sunday-after-9AM schedules strictly in the future and reschedules via computeNextWeeklyRun
- * - Graceful `stop()` clears all intervals, timeouts, and lock waiters
+ * Scheduler processing correctness tests
  */
-
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { AIIntelScheduler, SCHEDULES, type ScheduleConfig } from '../scheduler';
-import { OperationCoordinator } from '../core/operation-coordinator';
 
-describe('AIIntelScheduler', () => {
+const mockGetUnprocessed = vi.fn();
+const mockGetRecent = vi.fn();
+const mockProcessBatch = vi.fn();
+const mockInitialize = vi.fn().mockResolvedValue(undefined);
+const mockRunSynthesis = vi.fn().mockResolvedValue({ syntheses: [], digest: null });
+const mockFetchSources = vi.fn().mockResolvedValue({ successful: [], failed: [] });
+const mockGetDueForFetch = vi.fn().mockResolvedValue([]);
+const mockGetByType = vi.fn().mockResolvedValue([]);
+
+vi.mock('../index', () => ({
+  AIIntelOrchestrator: vi.fn().mockImplementation(() => ({
+    initialize: mockInitialize,
+    processBatch: mockProcessBatch,
+    runSynthesis: mockRunSynthesis,
+  })),
+}));
+
+vi.mock('../fetcher', () => ({
+  AIIntelFetcher: vi.fn().mockImplementation(() => ({
+    fetchSources: mockFetchSources,
+  })),
+}));
+
+vi.mock('../storage', () => ({
+  initializeDatabase: vi.fn().mockResolvedValue(undefined),
+  createDatabasePool: vi.fn(() => ({ end: vi.fn().mockResolvedValue(undefined) })),
+  withAdvisoryLock: vi.fn(async (_pool: unknown, _name: string, fn: () => Promise<unknown>) => ({
+    acquired: true,
+    value: await fn(),
+  })),
+  SourceStore: vi.fn().mockImplementation(() => ({
+    getDueForFetch: mockGetDueForFetch,
+    getByType: mockGetByType,
+  })),
+  ContentStore: vi.fn().mockImplementation(() => ({
+    getUnprocessed: mockGetUnprocessed,
+    getRecent: mockGetRecent,
+  })),
+}));
+
+describe('scheduler processing config', () => {
+  const originalEnv = { ...process.env };
+
   beforeEach(() => {
-    vi.useFakeTimers();
+    vi.resetModules();
+    vi.clearAllMocks();
+    process.env = { ...originalEnv };
+    delete process.env.PROCESS_LOOKBACK_DAYS;
+    delete process.env.PROCESS_BATCH_LIMIT;
   });
 
   afterEach(() => {
-    vi.useRealTimers();
-    vi.restoreAllMocks();
+    process.env = { ...originalEnv };
   });
 
-  function makeDeps() {
-    const orchestrator = {
-      initialize: vi.fn().mockResolvedValue(undefined),
-      processBatch: vi.fn().mockResolvedValue({
-        processed: 1,
-        relevant: 1,
-        claimsExtracted: 1,
-        timestamp: new Date(),
-      }),
-      runSynthesis: vi.fn().mockResolvedValue({
-        syntheses: [],
-        hypeAssessment: {
-          overhypedTopics: [],
-          underhypedTopics: [],
-          accuratelyAssessedTopics: [],
-          overallFieldSentiment: 0.5,
-          summary: '',
-        },
-        digest: null,
-      }),
-      close: vi.fn().mockResolvedValue(undefined),
-    };
-    const fetcher = {
-      fetchSources: vi.fn().mockResolvedValue({ successful: [], failed: [] }),
-      close: vi.fn().mockResolvedValue(undefined),
-    };
-    const sourceStore = {
-      getDueForFetch: vi.fn().mockResolvedValue([]),
-      getByType: vi.fn().mockResolvedValue([]),
-    };
-    const contentStore = {
-      getUnprocessed: vi.fn().mockResolvedValue([]),
-    };
-    return { orchestrator, fetcher, sourceStore, contentStore };
-  }
-
-  it('calls getUnprocessed (not getRecent) during processing', async () => {
-    const deps = makeDeps();
-    deps.contentStore.getUnprocessed.mockResolvedValueOnce([
-      { id: 101, sourceId: 1, externalId: 'ext-1', contentText: 'Substantive content about AI reasoning models.' },
-    ]);
-
-    const scheduler = new AIIntelScheduler(
-      { projectDir: '/tmp', dbUrl: 'postgresql://localhost/test' },
-      { ...deps, runInitialCycle: false }
-    );
-
-    await scheduler.runProcessing();
-
-    expect(deps.contentStore.getUnprocessed).toHaveBeenCalledWith(1);
-    expect(deps.orchestrator.processBatch).toHaveBeenCalledTimes(1);
-    await scheduler.stop();
+  it('defaults lookback to 30 days and batch limit to 50', async () => {
+    const { resolveProcessingConfig } = await import('../scheduler');
+    expect(resolveProcessingConfig()).toEqual({ lookbackDays: 30, batchLimit: 50 });
   });
 
-  it('prevents overlapping runs while queueing synthesis to run once active processing completes', async () => {
-    const deps = makeDeps();
-    let releaseFirst!: () => void;
-    let processInFlight = false;
-    let observedOverlap = false;
+  it('falls back to defaults for malformed, zero, or negative env values', async () => {
+    const { resolveProcessingConfig } = await import('../scheduler');
 
-    deps.contentStore.getUnprocessed.mockResolvedValue([{ id: 1 }]);
-    deps.orchestrator.processBatch.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          processInFlight = true;
-          releaseFirst = () => {
-            processInFlight = false;
-            resolve({ processed: 1, relevant: 1, claimsExtracted: 1, timestamp: new Date() });
-          };
-        })
-    );
-    deps.orchestrator.runSynthesis.mockImplementation(async () => {
-      if (processInFlight) observedOverlap = true;
-      return {
-        syntheses: [],
-        hypeAssessment: {
-          overhypedTopics: [],
-          underhypedTopics: [],
-          accuratelyAssessedTopics: [],
-          overallFieldSentiment: 0.5,
-          summary: '',
-        },
-        digest: null,
-      };
+    process.env.PROCESS_LOOKBACK_DAYS = 'nope';
+    process.env.PROCESS_BATCH_LIMIT = '0';
+    expect(resolveProcessingConfig()).toEqual({ lookbackDays: 30, batchLimit: 50 });
+
+    process.env.PROCESS_LOOKBACK_DAYS = '-5';
+    process.env.PROCESS_BATCH_LIMIT = '-1';
+    expect(resolveProcessingConfig()).toEqual({ lookbackDays: 30, batchLimit: 50 });
+  });
+
+  it('clamps excessive batch limit and accepts valid values', async () => {
+    const { resolveProcessingConfig } = await import('../scheduler');
+
+    process.env.PROCESS_LOOKBACK_DAYS = '14';
+    process.env.PROCESS_BATCH_LIMIT = '99999';
+    const cfg = resolveProcessingConfig();
+    expect(cfg.lookbackDays).toBe(14);
+    expect(cfg.batchLimit).toBeLessThanOrEqual(500);
+    expect(cfg.batchLimit).toBeGreaterThan(0);
+
+    process.env.PROCESS_BATCH_LIMIT = '25';
+    expect(resolveProcessingConfig().batchLimit).toBe(25);
+  });
+});
+
+describe('nextSundayDigestAt', () => {
+  it('returns same-day Sunday 09:00 when now is Sunday before 09:00', async () => {
+    const { nextSundayDigestAt } = await import('../scheduler');
+    const now = new Date(2026, 6, 26, 8, 0, 0, 0);
+    expect(now.getDay()).toBe(0);
+
+    const next = nextSundayDigestAt(now);
+
+    expect(next.getTime()).toBe(new Date(2026, 6, 26, 9, 0, 0, 0).getTime());
+    expect(next.getTime()).toBeGreaterThan(now.getTime());
+  });
+
+  it('returns next week when now is Sunday exactly 09:00', async () => {
+    const { nextSundayDigestAt } = await import('../scheduler');
+    const now = new Date(2026, 6, 26, 9, 0, 0, 0);
+    expect(now.getDay()).toBe(0);
+
+    const next = nextSundayDigestAt(now);
+
+    expect(next.getTime()).toBe(new Date(2026, 7, 2, 9, 0, 0, 0).getTime());
+    expect(next.getTime()).toBeGreaterThan(now.getTime());
+  });
+
+  it('returns next week when now is Sunday after 09:00', async () => {
+    const { nextSundayDigestAt } = await import('../scheduler');
+    const now = new Date(2026, 6, 26, 10, 15, 0, 0);
+    expect(now.getDay()).toBe(0);
+
+    const next = nextSundayDigestAt(now);
+
+    expect(next.getTime()).toBe(new Date(2026, 7, 2, 9, 0, 0, 0).getTime());
+    expect(next.getTime()).toBeGreaterThan(now.getTime());
+  });
+
+  it('returns upcoming Sunday 09:00 from Friday', async () => {
+    const { nextSundayDigestAt } = await import('../scheduler');
+    const now = new Date(2026, 6, 24, 12, 0, 0, 0);
+    expect(now.getDay()).toBe(5);
+
+    const next = nextSundayDigestAt(now);
+
+    expect(next.getTime()).toBe(new Date(2026, 6, 26, 9, 0, 0, 0).getTime());
+    expect(next.getTime()).toBeGreaterThan(now.getTime());
+  });
+});
+
+describe('scheduler processing selection', () => {
+  beforeEach(() => {
+    vi.resetModules();
+    vi.clearAllMocks();
+    mockGetUnprocessed.mockResolvedValue([]);
+    mockProcessBatch.mockResolvedValue({ processed: 0, relevant: 0, claimsExtracted: 0 });
+  });
+
+  it('calls getUnprocessed(lookbackDays, batchLimit) and never getRecent', async () => {
+    const { AIIntelScheduler, resolveProcessingConfig } = await import('../scheduler');
+    const cfg = resolveProcessingConfig();
+    const scheduler = new AIIntelScheduler({ autoStart: false });
+
+    await (scheduler as any).runProcessing();
+
+    expect(mockGetUnprocessed).toHaveBeenCalledWith(cfg.lookbackDays, cfg.batchLimit);
+    expect(mockGetRecent).not.toHaveBeenCalled();
+  });
+});
+
+describe('scheduler import side effects', () => {
+  beforeEach(() => {
+    vi.resetModules();
+    vi.clearAllMocks();
+  });
+
+  it('does not auto-start the worker on import', async () => {
+    await import('../scheduler');
+    expect(mockInitialize).not.toHaveBeenCalled();
+  });
+});
+
+describe('scheduler overlap and failure isolation', () => {
+  beforeEach(() => {
+    vi.resetModules();
+    vi.clearAllMocks();
+    mockGetUnprocessed.mockResolvedValue([{ id: 1, content_text: 'x' }]);
+  });
+
+  it('skips a second tick while the same task is in flight', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
     });
 
-    const scheduler = new AIIntelScheduler(
-      { projectDir: '/tmp', dbUrl: 'postgresql://localhost/test' },
-      { ...deps, runInitialCycle: false }
-    );
+    mockProcessBatch.mockImplementation(async () => {
+      await gate;
+      return { processed: 1, relevant: 1, claimsExtracted: 0 };
+    });
 
-    const first = scheduler.runProcessing();
-    // Duplicate processing tick skips immediately
-    await scheduler.runProcessing();
+    const { AIIntelScheduler } = await import('../scheduler');
+    const scheduler = new AIIntelScheduler({ autoStart: false });
 
-    // Synthesis arriving mid-processing queues without overlapping (does NOT drop the day!)
-    const queuedSynthesis = scheduler.runSynthesis();
-    await Promise.resolve();
+    const first = (scheduler as any).runTask('processing', () => (scheduler as any).runProcessing());
+    const second = (scheduler as any).runTask('processing', () => (scheduler as any).runProcessing());
 
-    expect(deps.orchestrator.processBatch).toHaveBeenCalledTimes(1);
-    expect(deps.orchestrator.runSynthesis).toHaveBeenCalledTimes(0);
-
-    // Completing processing immediately wakes the queued synthesis
-    releaseFirst();
+    await second; // should skip while first is in flight
+    release();
     await first;
-    await queuedSynthesis;
 
-    expect(observedOverlap).toBe(false);
-    expect(deps.orchestrator.runSynthesis).toHaveBeenCalledTimes(1);
-    await scheduler.stop();
+    expect(mockProcessBatch).toHaveBeenCalledTimes(1);
   });
 
-  it('allows concurrent per-provider fetches while guarding same-provider overlap and pipeline conflicts', async () => {
-    const deps = makeDeps();
-    const coordinator = new OperationCoordinator();
-    const resolvers = new Map<string, () => void>();
-    const started: string[] = [];
+  it('catches scheduled task errors with a generic message and keeps later ticks alive', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    mockProcessBatch
+      .mockRejectedValueOnce(new Error('DATABASE_URL=secret://leak prompt=SYSTEM content body token=abc'))
+      .mockResolvedValueOnce({ processed: 1, relevant: 1, claimsExtracted: 0 });
 
-    deps.sourceStore.getByType.mockImplementation(async (type: string) => [
-      { id: 1, type, identifier: `${type}-src` },
-    ]);
-    deps.fetcher.fetchSources.mockImplementation(async (sources: Array<{ type: string }>) => {
-      const provider = sources[0]?.type ?? 'unknown';
-      started.push(provider);
-      await new Promise<void>((resolve) => {
-        resolvers.set(provider, resolve);
-      });
-      return { successful: [{ source: provider, count: 1 }], failed: [] };
-    });
+    const { AIIntelScheduler } = await import('../scheduler');
+    const scheduler = new AIIntelScheduler({ autoStart: false });
 
-    const scheduler = new AIIntelScheduler(
-      { projectDir: '/tmp', dbUrl: 'postgresql://localhost/test' },
-      { ...deps, coordinator, runInitialCycle: false }
-    );
+    await (scheduler as any).runTask('processing', () => (scheduler as any).runProcessing());
+    await (scheduler as any).runTask('processing', () => (scheduler as any).runProcessing());
 
-    // Substack and YouTube run concurrently without starving each other
-    const pSubstack = scheduler.runFetch('substack');
-    const pYoutube = scheduler.runFetch('youtube');
-    await vi.advanceTimersByTimeAsync(0);
+    expect(mockProcessBatch).toHaveBeenCalledTimes(2);
 
-    expect(started).toEqual(['substack', 'youtube']);
+    const logged = errorSpy.mock.calls.map((c) => c.join(' ')).join('\n');
+    expect(logged).toMatch(/processing/i);
+    expect(logged).not.toMatch(/secret:\/\//i);
+    expect(logged).not.toMatch(/DATABASE_URL/i);
+    expect(logged).not.toMatch(/token=abc/i);
+    expect(logged).not.toMatch(/prompt=SYSTEM/i);
+    expect(logged).not.toMatch(/content body/i);
 
-    // Duplicate substack tick while substack is active skips
-    await scheduler.runFetch('substack');
-    expect(started).toEqual(['substack', 'youtube']);
+    errorSpy.mockRestore();
+  });
+});
 
-    resolvers.get('substack')?.();
-    resolvers.get('youtube')?.();
-    await Promise.all([pSubstack, pYoutube]);
-
-    // Conflicting exclusive `pipeline` lease blocks per-provider fetches
-    const pipeLease = coordinator.tryAcquire('pipeline');
-    expect(pipeLease.acquired).toBe(true);
-    await scheduler.runFetch('twitter');
-    expect(started).toEqual(['substack', 'youtube']);
-
-    if (pipeLease.acquired) {
-      coordinator.release('pipeline', pipeLease.lease.token);
-    }
-    await scheduler.stop();
+describe('scheduler weekly digest retry scheduling', () => {
+  beforeEach(() => {
+    vi.resetModules();
+    vi.clearAllMocks();
   });
 
-  it('scaled harmonic intervals execute ALL 5 providers, process, and synthesize with zero starvation', async () => {
-    const baseTime = new Date(2026, 10, 28, 0, 0, 0, 0); // Saturday 00:00
-    vi.setSystemTime(baseTime);
-    const deps = makeDeps();
+  it('installs the recurring interval even when the first Sunday run rejects, and a later tick succeeds', async () => {
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 
-    // Exact harmonic ratios of SCHEDULES (2h / 4h / 6h / 6h / 12h / 12h / 24h / 7d) scaled to ms
-    const scaledSchedules: ScheduleConfig = {
-      processing: 200,    // 2h
-      twitter: 400,       // 4h
-      substacks: 600,     // 6h
-      youtube: 600,       // 6h (same period as substack!)
-      blogs: 1200,        // 12h
-      podcasts: 1200,     // 12h (same period as blog & multiple of twitter/substack!)
-      synthesis: 2400,    // 24h (exact multiple of processing 200ms!)
-      weeklyDigest: 16800 // 7d
-    };
+    mockRunSynthesis
+      .mockRejectedValueOnce(
+        new Error('digest fail token=sk-live-ABC123 url=https://api.example/secret')
+      )
+      .mockResolvedValueOnce({ syntheses: [{ topic: 'scaling' }], digest: null });
 
-    const fetchCounts: Record<string, number> = {
-      twitter: 0,
-      substack: 0,
-      youtube: 0,
-      blog: 0,
-      podcast: 0,
-    };
-    let processCount = 0;
-    let synthesisCount = 0;
-    let activeProcess = false;
-    let activeSynthesis = false;
-    let conflictViolation = false;
+    type TimerCb = (...args: unknown[]) => void;
+    const timeouts: Array<{ id: object; ms: number; cb: TimerCb }> = [];
+    const intervals: Array<{ id: object; ms: number; cb: TimerCb }> = [];
+    let seq = 0;
 
-    deps.sourceStore.getByType.mockImplementation(async (type: string) => [
-      { id: 1, type, identifier: `${type}-1` },
-    ]);
-    deps.fetcher.fetchSources.mockImplementation(async (sources: Array<{ type: string }>) => {
-      const provider = sources[0]?.type;
-      await new Promise((resolve) => setTimeout(resolve, 40));
-      if (provider && provider in fetchCounts) {
-        fetchCounts[provider]++;
-      }
-      return { successful: [{ source: provider ?? 'unknown', count: 1 }], failed: [] };
+    const setTimeoutFn = vi.fn((cb: TimerCb, ms?: number) => {
+      const id = { kind: 'timeout', n: ++seq };
+      timeouts.push({ id, ms: ms ?? 0, cb });
+      return id as unknown as NodeJS.Timeout;
+    });
+    const setIntervalFn = vi.fn((cb: TimerCb, ms?: number) => {
+      const id = { kind: 'interval', n: ++seq };
+      intervals.push({ id, ms: ms ?? 0, cb });
+      return id as unknown as NodeJS.Timeout;
+    });
+    const clearTimeoutFn = vi.fn();
+    const clearIntervalFn = vi.fn();
+
+    // Fixed Friday so ms-until-Sunday is deterministic and non-zero.
+    // Only fake Date — timers are injected; keep real timers for waitFor.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-07-24T12:00:00.000Z')); // Friday
+
+    const { AIIntelScheduler } = await import('../scheduler');
+    const scheduler = new AIIntelScheduler({
+      autoStart: false,
+      setTimeoutFn: setTimeoutFn as unknown as typeof setTimeout,
+      setIntervalFn: setIntervalFn as unknown as typeof setInterval,
+      clearTimeoutFn: clearTimeoutFn as unknown as typeof clearTimeout,
+      clearIntervalFn: clearIntervalFn as unknown as typeof clearInterval,
     });
 
-    deps.contentStore.getUnprocessed.mockResolvedValue([{ id: 1 }]);
-    deps.orchestrator.processBatch.mockImplementation(async () => {
-      if (activeSynthesis) conflictViolation = true;
-      activeProcess = true;
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      activeProcess = false;
-      processCount++;
-      return { processed: 1, relevant: 1, claimsExtracted: 1, timestamp: new Date() };
+    (scheduler as any).running = true;
+    (scheduler as any).scheduleWeeklyDigest();
+
+    expect(setTimeoutFn).toHaveBeenCalledTimes(1);
+    expect(intervals).toHaveLength(0);
+
+    // Fire the initial Sunday timeout.
+    const initial = timeouts[0];
+    expect(initial.ms).toBeGreaterThan(0);
+    initial.cb();
+
+    // Allow the first runTask rejection to fully settle (incl. inFlight clear).
+    await vi.waitFor(() => {
+      expect(mockRunSynthesis).toHaveBeenCalledTimes(1);
+      expect((scheduler as any).inFlight.has('weekly-digest')).toBe(false);
     });
 
-    deps.orchestrator.runSynthesis.mockImplementation(async () => {
-      if (activeProcess) conflictViolation = true;
-      activeSynthesis = true;
-      await new Promise((resolve) => setTimeout(resolve, 30));
-      activeSynthesis = false;
-      synthesisCount++;
-      return {
-        syntheses: [],
-        hypeAssessment: {
-          overhypedTopics: [],
-          underhypedTopics: [],
-          accuratelyAssessedTopics: [],
-          overallFieldSentiment: 0.5,
-          summary: '',
+    // Recurring interval must be installed despite first-run failure.
+    expect(intervals.length).toBeGreaterThanOrEqual(1);
+    const weekly = intervals.find((i) => i.ms === 7 * 24 * 60 * 60 * 1000);
+    expect(weekly).toBeDefined();
+
+    // Later interval tick succeeds (single-flight/error isolation preserved).
+    weekly!.cb();
+    await vi.waitFor(() => {
+      expect(mockRunSynthesis).toHaveBeenCalledTimes(2);
+      expect((scheduler as any).inFlight.has('weekly-digest')).toBe(false);
+    });
+
+    const errLogged = errorSpy.mock.calls.map((c) => c.join(' ')).join('\n');
+    expect(errLogged).toMatch(/weekly-digest/i);
+    expect(errLogged).not.toMatch(/sk-live-ABC123/i);
+
+    vi.useRealTimers();
+    logSpy.mockRestore();
+    errorSpy.mockRestore();
+  });
+
+  it('retains the initial timeout handle so stop() clears it and the delayed first digest never runs', async () => {
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+    const exitFn = vi.fn();
+
+    type TimerCb = (...args: unknown[]) => void;
+    const timeouts: Array<{ id: object; ms: number; cb: TimerCb; cleared: boolean }> = [];
+    const clearedTimeoutIds: object[] = [];
+    let seq = 0;
+
+    const setTimeoutFn = vi.fn((cb: TimerCb, ms?: number) => {
+      const id = { kind: 'timeout', n: ++seq };
+      timeouts.push({ id, ms: ms ?? 0, cb, cleared: false });
+      return id as unknown as NodeJS.Timeout;
+    });
+    const setIntervalFn = vi.fn((cb: TimerCb, ms?: number) => {
+      return { kind: 'interval', n: ++seq } as unknown as NodeJS.Timeout;
+    });
+    const clearTimeoutFn = vi.fn((id: object) => {
+      clearedTimeoutIds.push(id);
+      const t = timeouts.find((x) => x.id === id);
+      if (t) t.cleared = true;
+    });
+    const clearIntervalFn = vi.fn();
+
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-07-24T12:00:00.000Z'));
+
+    const { AIIntelScheduler } = await import('../scheduler');
+    const scheduler = new AIIntelScheduler({
+      autoStart: false,
+      exitFn,
+      setTimeoutFn: setTimeoutFn as unknown as typeof setTimeout,
+      setIntervalFn: setIntervalFn as unknown as typeof setInterval,
+      clearTimeoutFn: clearTimeoutFn as unknown as typeof clearTimeout,
+      clearIntervalFn: clearIntervalFn as unknown as typeof clearInterval,
+    });
+
+    (scheduler as any).running = true;
+    (scheduler as any).scheduleWeeklyDigest();
+
+    expect(timeouts).toHaveLength(1);
+    const initialId = timeouts[0].id;
+
+    await scheduler.stop();
+
+    expect(clearTimeoutFn).toHaveBeenCalledWith(initialId);
+    expect(timeouts[0].cleared).toBe(true);
+    expect(exitFn).toHaveBeenCalledTimes(1);
+    expect(exitFn).toHaveBeenCalledWith(0);
+
+    // Even if something invoked the callback after stop, running=false should
+    // prevent work — but the primary contract is the handle was cleared.
+    expect(mockRunSynthesis).not.toHaveBeenCalled();
+
+    vi.useRealTimers();
+    exitSpy.mockRestore();
+    logSpy.mockRestore();
+  });
+
+  it('schedules the following Sunday when restarted after 09:00 on Sunday', async () => {
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    type TimerCb = (...args: unknown[]) => void;
+    const timeouts: Array<{ id: object; ms: number; cb: TimerCb }> = [];
+    let seq = 0;
+
+    const setTimeoutFn = vi.fn((cb: TimerCb, ms?: number) => {
+      const id = { kind: 'timeout', n: ++seq };
+      timeouts.push({ id, ms: ms ?? 0, cb });
+      return id as unknown as NodeJS.Timeout;
+    });
+    const setIntervalFn = vi.fn((cb: TimerCb, ms?: number) => {
+      return { kind: 'interval', n: ++seq } as unknown as NodeJS.Timeout;
+    });
+
+    const now = new Date(2026, 6, 26, 10, 15, 0, 0);
+    const expected = new Date(2026, 7, 2, 9, 0, 0, 0);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(now);
+
+    const { AIIntelScheduler } = await import('../scheduler');
+    const scheduler = new AIIntelScheduler({
+      autoStart: false,
+      setTimeoutFn: setTimeoutFn as unknown as typeof setTimeout,
+      setIntervalFn: setIntervalFn as unknown as typeof setInterval,
+      clearTimeoutFn: vi.fn() as unknown as typeof clearTimeout,
+      clearIntervalFn: vi.fn() as unknown as typeof clearInterval,
+    });
+
+    (scheduler as any).running = true;
+    (scheduler as any).scheduleWeeklyDigest();
+
+    expect(timeouts).toHaveLength(1);
+    expect(timeouts[0].ms).toBe(expected.getTime() - now.getTime());
+    expect(timeouts[0].ms).toBeGreaterThan(0);
+
+    vi.useRealTimers();
+    logSpy.mockRestore();
+  });
+});
+
+describe('scheduler fetch error redaction', () => {
+  beforeEach(() => {
+    vi.resetModules();
+    vi.clearAllMocks();
+  });
+
+  it('logs bounded failure counts without raw credential-looking error strings', async () => {
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const credentialLikeError = [
+      'GET https://api.twitterapi.io/v1/tweets?key=',
+      ['sk-', 'fixture-', 'credential'].join(''),
+      ' failed: bearer=',
+      ['tok_', 'fixture'].join(''),
+      ' body={"token":"',
+      ['fixture', '-payload'].join(''),
+      '"}',
+    ].join('');
+
+    mockGetDueForFetch.mockResolvedValueOnce([{ id: 1, name: 'lab-x', type: 'twitter' }]);
+    mockFetchSources.mockResolvedValueOnce({
+      successful: [],
+      failed: [
+        {
+          source: 'lab-x',
+          error: credentialLikeError,
         },
-        digest: null,
-      };
+      ],
     });
 
-    const scheduler = new AIIntelScheduler(
-      { projectDir: '/tmp', dbUrl: 'postgresql://localhost/test' },
-      {
-        ...deps,
-        now: () => new Date(),
-        schedules: scaledSchedules,
-        synthesisWaitTimeoutMs: 1000,
-        runInitialCycle: false,
-      }
-    );
+    const { AIIntelScheduler } = await import('../scheduler');
+    const scheduler = new AIIntelScheduler({ autoStart: false });
 
-    await scheduler.start();
+    await (scheduler as any).runAllFetches();
 
-    // Run across 2 full 24h cycles (4800ms + drain margin)
-    await vi.advanceTimersByTimeAsync(5000);
-    await scheduler.stop();
+    const logged = [...logSpy.mock.calls, ...errorSpy.mock.calls]
+      .map((c) => c.join(' '))
+      .join('\n');
 
-    expect(conflictViolation).toBe(false);
-    // Zero starvation: EVERY provider, process, and daily synthesis ran on schedule!
-    expect(fetchCounts.twitter).toBeGreaterThanOrEqual(12);
-    expect(fetchCounts.substack).toBeGreaterThanOrEqual(8);
-    expect(fetchCounts.youtube).toBeGreaterThanOrEqual(8);
-    expect(fetchCounts.blog).toBeGreaterThanOrEqual(4);
-    expect(fetchCounts.podcast).toBeGreaterThanOrEqual(4);
-    expect(processCount).toBeGreaterThanOrEqual(20);
-    expect(synthesisCount).toBeGreaterThanOrEqual(2);
-  });
+    expect(logged).toMatch(/Failed:\s*1/i);
+    expect(logged).not.toContain(['sk-', 'fixture-', 'credential'].join(''));
+    expect(logged).not.toContain(['tok_', 'fixture'].join(''));
+    expect(logged).not.toMatch(/bearer=/i);
+    expect(logged).not.toMatch(/api\.twitterapi\.io/i);
+    expect(logged).not.toContain(['fixture', '-payload'].join(''));
 
-  it('does NOT fire weekly digest immediately when started on Sunday afternoon, reschedules weekly, and clears timers on stop', async () => {
-    const sundayAfternoon = new Date(2026, 10, 29, 14, 0, 0, 0); // Sunday 2 PM
-    vi.setSystemTime(sundayAfternoon);
-    const deps = makeDeps();
-
-    const scheduler = new AIIntelScheduler(
-      { projectDir: '/tmp', dbUrl: 'postgresql://localhost/test' },
-      { ...deps, now: () => new Date(), runInitialCycle: false }
-    );
-
-    await scheduler.start();
-
-    // Advance 1 hour: weekly digest must NOT fire (was negative-delay bug!)
-    await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
-    expect(deps.orchestrator.runSynthesis).toHaveBeenCalledTimes(0);
-
-    // Stop clears every scheduled interval, stagger timeout, and weekly timeout
-    await scheduler.stop();
-    await vi.advanceTimersByTimeAsync(SCHEDULES.weeklyDigest * 2);
-    expect(deps.orchestrator.runSynthesis).toHaveBeenCalledTimes(0);
-    expect(deps.contentStore.getUnprocessed).toHaveBeenCalledTimes(0);
-    expect(deps.sourceStore.getByType).toHaveBeenCalledTimes(0);
+    logSpy.mockRestore();
+    errorSpy.mockRestore();
   });
 });

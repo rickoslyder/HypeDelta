@@ -35,6 +35,7 @@ export const CONTENT_CATEGORIES = [
   'anthropic',
   'openai',
   'deepmind',
+  'google',
   'meta',
   'xai',
   'mistral',

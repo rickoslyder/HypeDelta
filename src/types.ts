@@ -1,34 +1,41 @@
 /**
  * Type Definitions for AI Intelligence Extraction System
  *
- * Canonical enum unions are defined once in `./core/enums` and re-exported here.
+ * Canonical enum unions are defined once in `./core/enums` (and `./topic-taxonomy`
+ * for `CanonicalTopic`) and re-exported here.
+ * Allowed author roles (`AuthorCategory`):
+ *   lab-researcher | critic | academic | independent | journalist | unknown
  */
 
 import type {
   SourceType,
   AuthorCategory,
   ContentCategory,
-  Topic,
   ContentType,
   ClaimType,
   Stance,
   Timeframe,
   EvidenceQuality,
-  PredictionStatus,
+  PredictionStatus as CorePredictionStatus,
 } from './core/enums';
+import type { CanonicalTopic } from './topic-taxonomy';
+import type { TopicSynthesis } from './topic-synthesis';
+
+export type Topic = CanonicalTopic;
 
 export type {
   SourceType,
   AuthorCategory,
   ContentCategory,
-  Topic,
   ContentType,
   ClaimType,
   Stance,
   Timeframe,
   EvidenceQuality,
-  PredictionStatus,
+  TopicSynthesis,
 };
+
+export type PredictionStatus = CorePredictionStatus | 'pending';
 
 export {
   SOURCE_TYPES,
@@ -81,6 +88,7 @@ export interface ExtractedClaim {
   claimText: string;
   claimType: ClaimType;
   topic: Topic;
+  rawTopic?: string | null;
   stance: Stance;
   bullishness: number;        // 0.0 (max bearish) to 1.0 (max bullish)
   confidence: number;          // 0.0 to 1.0 - how confident the author seems
@@ -122,20 +130,6 @@ export interface Disagreement {
   criticPosition: string;
 }
 
-export interface TopicSynthesis {
-  topic: Topic;
-  claimCount: number; // Number of claims analyzed for this topic
-  labConsensus: string;
-  criticConsensus: string;
-  keyAgreements: string[];
-  keyDisagreements: Disagreement[];
-  hypeDelta: HypeDelta;
-  emergingNarratives: string[];
-  notablePredictions: Prediction[];
-  evidenceQuality: number;
-  synthesisNarrative?: string;
-}
-
 export interface TopicHypeScore {
   topic: Topic;
   score: number;              // -1 (underhyped) to +1 (overhyped)
@@ -170,6 +164,7 @@ export interface Prediction {
   confidence: number;
   timeframe: Timeframe;
   topic: Topic;
+  rawTopic?: string | null;
   madeAt: Date;
   targetDate?: Date;          // derived from timeframe
   verifiedAt?: Date;
@@ -229,9 +224,14 @@ export interface SynthesisResult {
 export interface ProcessingResult {
   processed: number;
   relevant: number;
+  /** Persisted claim count (compatibility alias of persistedClaims). */
   claimsExtracted: number;
   timestamp: Date;
   errors?: string[];
+  agentOutputs: number;
+  admittedClaims: number;
+  rejectedClaims: number;
+  persistedClaims: number;
 }
 
 export interface BatchResult<T> {

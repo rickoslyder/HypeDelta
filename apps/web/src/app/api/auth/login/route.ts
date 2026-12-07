@@ -1,5 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
-import { generateAuthToken, verifyAdminPassword } from "@/lib/auth";
+import {
+  generateAuthToken,
+  getAdminSessionSecret,
+  isAdminAuthConfigured,
+  verifyAdminPassword,
+} from "@/lib/auth";
 
 // Bounded in-memory rate limiting - track failed attempts per IP
 const failedAttempts = new Map<string, { count: number; lastAttempt: number }>();
@@ -77,10 +82,10 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Invalid JSON request body" }, { status: 400 });
     }
 
-    const expectedPassword = process.env.ADMIN_PASSWORD;
+    const sessionSecret = getAdminSessionSecret();
 
-    // Fail closed: admin access must be explicitly configured.
-    if (!expectedPassword) {
+    // Fail closed: both login credential and session secret must be configured.
+    if (!isAdminAuthConfigured() || !sessionSecret) {
       return NextResponse.json(
         { error: "Admin access is not configured" },
         { status: 503 }
@@ -97,7 +102,9 @@ export async function POST(request: NextRequest) {
 
     clearFailedAttempts(ip);
 
-    const token = await generateAuthToken(expectedPassword);
+    // Generate secure token (HMAC-signed with ADMIN_SESSION_SECRET; the token
+    // never contains the password itself)
+    const token = await generateAuthToken(sessionSecret);
 
     const response = NextResponse.json({ success: true });
     response.cookies.set("admin-auth", token, {

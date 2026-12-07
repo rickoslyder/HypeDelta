@@ -28,8 +28,25 @@ const execFileAsync = promisify(execFile);
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-const POOL_OWNERS = new Set(['src/storage.ts', 'apps/web/src/lib/db.ts']);
-const SQL_WRITE_OWNERS = new Set(['src/storage.ts', 'apps/web/src/lib/db.ts']);
+const POOL_OWNERS = new Set(['src/db-pool.ts', 'apps/web/src/lib/db.ts']);
+const SQL_WRITE_OWNERS = new Set([
+  'src/storage.ts',
+  'apps/web/src/lib/db.ts',
+  // Versioned schema migrations & dedicated append-only observability ledgers
+  'src/migrations/runner.ts',
+  'src/pipeline-ledger.ts',
+  'src/model-attempt-ledger.ts',
+  // Explicit operator-invoked historical quote recovery backfill (--execute gated)
+  'src/quote-backfill.ts',
+]);
+// Pure SQL DDL/migration template builders — must NEVER import `pg` directly
+const PURE_MIGRATION_SQL_BUILDERS = new Set([
+  'src/migrations/files.ts',
+  'src/author-side.ts',
+  'src/researcher-identity.ts',
+  'src/source-reliability.ts',
+  'src/topic-taxonomy.ts',
+]);
 
 // Ratchet caps (tightened to 0 after Wave 1 hardening!)
 const MAX_EXPLICIT_ANY_SRC = 0;
@@ -395,29 +412,40 @@ async function runRatchets(): Promise<void> {
     const codeOnly = scanTypeScriptSource(content, true);
     const codeWithStrings = scanTypeScriptSource(content, false);
 
-    // Rule 1: Single Pool owner
+    // Rule 1: Single Pool owner (catches both `new Pool(` and `new pg.Pool(`)
     if (
       !POOL_OWNERS.has(r) &&
       r !== 'scripts/check-architecture-ratchets.ts' &&
-      /\bnew\s+Pool\s*\(/.test(codeOnly)
+      /\bnew\s+(?:pg\s*\.\s*)?Pool\s*\(/.test(codeOnly)
     ) {
       violations.push({
         rule: 'single-pool-owner',
         file: r,
-        detail: 'Direct `new Pool(...)` outside src/storage.ts or apps/web/src/lib/db.ts',
+        detail: 'Direct `new Pool(...)` outside src/db-pool.ts or apps/web/src/lib/db.ts',
       });
     }
 
-    // Rule 2: Single SQL write owner (case-insensitive)
+    // Rule 2: Canonical SQL write owners (case-insensitive)
+    if (
+      PURE_MIGRATION_SQL_BUILDERS.has(r) &&
+      (/\bfrom\s+['"]pg['"]/.test(codeWithStrings) || /\bimport\s*\(\s*['"]pg['"]\s*\)/.test(codeWithStrings))
+    ) {
+      violations.push({
+        rule: 'pure-migration-sql-builder',
+        file: r,
+        detail: 'Migration SQL template builder must remain pure and never import pg directly',
+      });
+    }
     if (
       !SQL_WRITE_OWNERS.has(r) &&
+      !PURE_MIGRATION_SQL_BUILDERS.has(r) &&
       r !== 'scripts/check-architecture-ratchets.ts' &&
       /\b(INSERT\s+INTO|UPDATE\s+[a-z_][a-z0-9_."]*\s+SET|DELETE\s+FROM)\b/i.test(codeWithStrings)
     ) {
       violations.push({
         rule: 'single-sql-write-owner',
         file: r,
-        detail: 'Raw SQL write outside canonical store owner (src/storage.ts or apps/web/src/lib/db.ts)',
+        detail: 'Raw SQL write outside canonical store/ledger/migration owner',
       });
     }
 

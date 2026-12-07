@@ -1,15 +1,17 @@
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { getClaims } from "@/lib/db";
+import { getClaims, getClaimFacets } from "@/lib/db";
+import { FreshnessBanner } from "@/components/freshness-banner";
 import { Pagination } from "@/components/ui/pagination";
 import { SearchInput } from "@/components/search-input";
 import {
   clampInt,
-  classifyAuthorBucket,
   classifySentiment,
   formatRelativeTime,
 } from "@hypedelta/core";
+import { claimDetailHref, claimsFilterHref, researcherHref } from "@/lib/claim-href";
+import { authorRoleToSide } from "@hypedelta/author-side";
 import { MessageSquare, Calendar, User, ExternalLink, X } from "lucide-react";
 import Link from "next/link";
 
@@ -43,6 +45,18 @@ export default async function ClaimsPage({ searchParams }: ClaimsPageProps) {
     limit: ITEMS_PER_PAGE,
     offset: initialOffset,
   });
+  const facets = await getClaimFacets({
+    search: params.q,
+    days,
+    author: params.author,
+  });
+  const filterState = {
+    q: params.q,
+    topic: params.topic,
+    type: params.type,
+    days: params.days,
+    author: params.author,
+  };
 
   let totalPages = Math.ceil(total / ITEMS_PER_PAGE);
   const currentPage = totalPages > 0 ? Math.min(requestedPage, totalPages) : 1;
@@ -63,13 +77,15 @@ export default async function ClaimsPage({ searchParams }: ClaimsPageProps) {
     totalPages = Math.ceil(total / ITEMS_PER_PAGE);
   }
 
-  const uniqueTopics = [...new Set(claims.map((c) => c.topic))].filter(Boolean);
-  const uniqueTypes = [...new Set(claims.map((c) => c.claim_type))].filter(Boolean);
+  const uniqueTopics = facets.topics;
+  const uniqueTypes = facets.types;
 
   const showingStart = total === 0 || claims.length === 0 ? 0 : offset + 1;
   const showingEnd = total === 0 || claims.length === 0 ? 0 : Math.min(offset + claims.length, total);
 
   return (
+    <div>
+      <FreshnessBanner />
     <div className="w-full px-4 md:px-8 lg:px-12 py-8">
       <div className="mb-8">
         <h1 className="text-3xl font-bold mb-2">Claims Browser</h1>
@@ -97,7 +113,7 @@ export default async function ClaimsPage({ searchParams }: ClaimsPageProps) {
             <div className="space-y-2">
               <label className="text-sm font-medium">Topic</label>
               <div className="flex flex-wrap gap-1">
-                <Link href="/claims">
+                <Link href={claimsFilterHref(filterState, { topic: null })}>
                   <Badge
                     variant={!params.topic ? "default" : "outline"}
                     className="cursor-pointer"
@@ -106,7 +122,7 @@ export default async function ClaimsPage({ searchParams }: ClaimsPageProps) {
                   </Badge>
                 </Link>
                 {uniqueTopics.slice(0, 8).map((topic) => (
-                  <Link key={topic} href={`/claims?topic=${encodeURIComponent(topic)}`}>
+                  <Link key={topic} href={claimsFilterHref(filterState, { topic, page: null })}>
                     <Badge
                       variant={params.topic === topic ? "default" : "outline"}
                       className="cursor-pointer capitalize"
@@ -122,7 +138,7 @@ export default async function ClaimsPage({ searchParams }: ClaimsPageProps) {
             <div className="space-y-2">
               <label className="text-sm font-medium">Type</label>
               <div className="flex flex-wrap gap-1">
-                <Link href={params.topic ? `/claims?topic=${encodeURIComponent(params.topic)}` : "/claims"}>
+                <Link href={claimsFilterHref(filterState, { type: null })}>
                   <Badge
                     variant={!params.type ? "default" : "outline"}
                     className="cursor-pointer"
@@ -133,7 +149,7 @@ export default async function ClaimsPage({ searchParams }: ClaimsPageProps) {
                 {uniqueTypes.map((type) => (
                   <Link
                     key={type}
-                    href={`/claims?${params.topic ? `topic=${encodeURIComponent(params.topic)}&` : ""}type=${encodeURIComponent(type)}`}
+                    href={claimsFilterHref(filterState, { type, page: null })}
                   >
                     <Badge
                       variant={params.type === type ? "default" : "outline"}
@@ -153,7 +169,7 @@ export default async function ClaimsPage({ searchParams }: ClaimsPageProps) {
                 {[7, 14, 30, 90].map((d) => (
                   <Link
                     key={d}
-                    href={`/claims?${params.topic ? `topic=${encodeURIComponent(params.topic)}&` : ""}${params.type ? `type=${encodeURIComponent(params.type)}&` : ""}days=${d}`}
+                    href={claimsFilterHref(filterState, { days: String(d), page: null })}
                   >
                     <Badge
                       variant={days === d ? "default" : "outline"}
@@ -197,7 +213,7 @@ export default async function ClaimsPage({ searchParams }: ClaimsPageProps) {
       <div className="space-y-4">
         {claims.map((claim) => {
           const sentiment = claim.bullishness !== null ? classifySentiment(claim.bullishness) : null;
-          const authorBucket = claim.author_category ? classifyAuthorBucket(claim.author_category) : null;
+          const authorSide = claim.author_category ? authorRoleToSide(claim.author_category) : null;
 
           return (
             <Card key={claim.id}>
@@ -237,13 +253,13 @@ export default async function ClaimsPage({ searchParams }: ClaimsPageProps) {
                           : "Neutral"}
                       </Badge>
                     )}
-                    {claim.author_category && authorBucket && (
+                    {claim.author_category && authorSide && (
                       <Badge
                         variant="outline"
                         className={
-                          authorBucket === "lab"
+                          authorSide === "lab"
                             ? "border-blue-500 text-blue-600"
-                            : authorBucket === "critic"
+                            : authorSide === "critic"
                             ? "border-orange-500 text-orange-600"
                             : "border-gray-400 text-gray-600"
                         }
@@ -254,7 +270,11 @@ export default async function ClaimsPage({ searchParams }: ClaimsPageProps) {
                   </div>
 
                   {/* Claim content */}
-                  <p className="text-sm leading-relaxed">{claim.claim_text}</p>
+                  <p className="text-sm leading-relaxed">
+                    <Link href={claimDetailHref(claim.id)} className="hover:underline">
+                      {claim.claim_text}
+                    </Link>
+                  </p>
 
                   {/* Supporting quote if available */}
                   {claim.supporting_quote && (
@@ -265,14 +285,14 @@ export default async function ClaimsPage({ searchParams }: ClaimsPageProps) {
 
                   {/* Metadata */}
                   <div className="flex flex-wrap items-center gap-4 text-xs text-muted-foreground">
-                    {claim.author_handle && claim.author_handle !== "null" ? (
+                    {claim.researcher_slug || (claim.author_handle && claim.author_handle !== "null") ? (
                       <div className="flex items-center gap-1">
                         <User className="h-3 w-3" />
                         <Link
-                          href={`/researchers/${encodeURIComponent(claim.author_handle)}`}
+                          href={researcherHref(claim.researcher_slug || claim.author_handle || "")}
                           className="hover:underline"
                         >
-                          @{claim.author_handle}
+                          {claim.researcher_display_name || claim.author_handle}
                         </Link>
                       </div>
                     ) : claim.author_category ? (
@@ -335,6 +355,7 @@ export default async function ClaimsPage({ searchParams }: ClaimsPageProps) {
           />
         </div>
       )}
+    </div>
     </div>
   );
 }

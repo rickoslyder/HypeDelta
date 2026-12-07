@@ -2,21 +2,15 @@ import { randomUUID } from 'node:crypto';
 /**
  * AI Intelligence Extraction & Synthesis Layer
  *
- * Architecture:
- * - Claude Agent SDK: Skills-based extraction via .claude/skills/
- * - GLM 4.7 (via Z.ai): Bulk filtering when haiku model is used
- * - Subagents: Isolated task execution via .claude/agents/
- *
  * Pipeline:
  * 1. INGEST: Raw content from fetchers → preprocessing
- * 2. FILTER: content-filter skill (routes to GLM via haiku)
- * 3. EXTRACT: claim-extraction skill (nuanced Claude analysis)
+ * 2. FILTER: StageModelRouter (deepseek-v4-flash)
+ * 3. EXTRACT: StageModelRouter (deepseek-v4-flash)
  * 4. ENRICH: Add embeddings, cross-references, topic tags
- * 5. SYNTHESIZE: topic-synthesis + hype-assessment skills
- * 6. OUTPUT: digest-generation skill produces weekly digest
+ * 5. SYNTHESIZE / HYPE: StageModelRouter (kimi-k3)
+ * 6. OUTPUT: digest via StageModelRouter (kimi-k3 markdown)
  */
 
-import { AIIntelAgent, GLMClient } from './agent-sdk-wrapper';
 import {
   ContentStore,
   ClaimStore,
@@ -26,22 +20,44 @@ import {
   type PoolType,
 } from './storage';
 import { EmbeddingService } from './embeddings';
-import { FILTER_PROMPT } from './prompts';
+import { normalizeAuthorRole } from './author-side';
+import { normalizeExternalId } from './external-id';
 import {
-  applyFilterAssessments,
+  CANONICAL_TOPICS,
+  normalizeTopic,
+  topicPreservation,
+  uniqueCanonicalTopics,
+} from './topic-taxonomy';
+import {
+  clampScore,
+  normalizeClaimType,
+  normalizeContentType,
+  normalizeEvidenceQuality,
+  normalizeStance,
+  normalizeTimeframe,
+} from './core/enums';
+import {
   extractBatchContentIds,
   extractContentText,
-  normalizeClaimRecords,
+  MIN_RELEVANCE_THRESHOLD,
   preFilterContent,
-  resolveClaimAttribution,
-  type ContentInputLike,
+  type RawFilterAssessment,
 } from './core/pipeline-core';
 import type {
   RawContent,
   FilteredContent,
   ExtractedClaim,
-  HypeDelta,
 } from './types';
+import {
+  type TopicSynthesis,
+  normalizeDigestMarkdown,
+  toCanonicalTopicSynthesis,
+} from './topic-synthesis';
+import { ModelRoutingError } from './model-routing';
+import {
+  HypeAssessmentSchema,
+  type PipelineAgent,
+} from './pipeline-model-agent';
 
 // ============================================================================
 // CONFIGURATION
@@ -53,14 +69,20 @@ export interface OrchestratorConfig {
   pool?: PoolType;
   embeddingProvider?: 'ollama' | 'openai' | 'voyage';
   useSkills?: boolean;
-  glmFallback?: boolean;
+  agent?: PipelineAgent;
+  modelAttemptStore?: { close: () => Promise<void> };
 }
 
 export interface ProcessingResult {
   processed: number;
   relevant: number;
+  /** Persisted claim count (compatibility alias of persistedClaims). */
   claimsExtracted: number;
   timestamp: Date;
+  agentOutputs: number;
+  admittedClaims: number;
+  rejectedClaims: number;
+  persistedClaims: number;
 }
 
 export interface SynthesisOptions {
@@ -73,33 +95,6 @@ export interface SynthesisResult {
   syntheses: TopicSynthesis[];
   hypeAssessment: HypeAssessment;
   digest: string | null;
-}
-
-interface TopicSynthesis {
-  topic: string;
-  claimCount: number; // For balanced digest coverage
-  labConsensus: string;
-  criticConsensus: string;
-  agreements: string[];
-  disagreements: Disagreement[];
-  emergingNarratives: string[];
-  predictions: Prediction[];
-  evidenceQuality: number;
-  hypeDelta: HypeDelta;
-  synthesisNarrative: string;
-}
-
-interface Disagreement {
-  point: string;
-  labPosition: string;
-  criticPosition: string;
-}
-
-interface Prediction {
-  text: string;
-  author: string;
-  confidence: number;
-  timeframe: string;
 }
 
 interface HypeAssessment {
@@ -123,8 +118,16 @@ interface TopicHypeScore {
  */
 export type BatchContentItem = RawContent & {
   content_text?: string;
+  contentText?: string;
   source_id?: number;
   external_id?: string;
+  source_url?: string;
+  source_identifier?: string;
+  sourceIdentifier?: string;
+  identifier?: string;
+  author_name?: string;
+  authorName?: string;
+  author_category?: string;
   published_at?: Date | string;
 };
 
@@ -134,18 +137,58 @@ type EnrichedPipelineClaim = ExtractedClaim & {
   potentialContradictions?: string[];
 };
 
-interface ClaimLike {
-  topic?: string;
-  claimText?: string;
-  claim_text?: string;
-  author?: string;
-  authorCategory?: string;
+interface RawExtractedClaimLike {
+  contentId?: unknown;
+  claimText?: unknown;
+  text?: unknown;
+  claimType?: unknown;
+  topic?: unknown;
+  stance?: unknown;
+  bullishness?: unknown;
+  confidence?: unknown;
+  timeframe?: unknown;
+  targetEntity?: unknown;
+  evidenceProvided?: unknown;
+  quoteworthiness?: unknown;
+  relatedTo?: unknown;
+  authorCategory?: unknown;
+  sourceUrl?: unknown;
+  originalQuote?: unknown;
+}
+
+type FilteredDbItem = FilteredContent & {
+  source_id?: number;
+  external_id?: string;
+  content_text?: string;
+  contentText?: string;
+  source_url?: string;
+  source_identifier?: string;
+  sourceIdentifier?: string;
+  identifier?: string;
+  author_name?: string;
+  authorName?: string;
   author_category?: string;
-  stance?: string;
-  bullishness?: number;
-  confidence?: number;
-  claimType?: string;
-  claim_type?: string;
+  published_at?: Date | string;
+};
+
+interface ContentProvenance {
+  url?: string | null;
+  sourceIdentifier?: string | null;
+  authorName?: string | null;
+  author?: string | null;
+  authorCategory?: string | null;
+  contentText?: string;
+}
+
+function nonBlank(v: unknown): string | undefined {
+  if (v == null) return undefined;
+  const s = String(v).trim();
+  return s === '' ? undefined : s;
+}
+
+function sourceTextOf(item: FilteredDbItem): string {
+  const v = item.content ?? item.content_text ?? item.contentText ?? '';
+  return typeof v === 'string' ? v : String(v ?? '');
 }
 
 // ============================================================================
@@ -153,25 +196,19 @@ interface ClaimLike {
 // ============================================================================
 
 export class AIIntelOrchestrator {
-  private agent: AIIntelAgent;
-  private glm: GLMClient | null = null;
+  private agent: PipelineAgent | null;
   private readonly pool: PoolType;
   private readonly ownsPool: boolean;
+  private closing: Promise<void> | null = null;
   public contentStore: ContentStore;
   public claimStore: ClaimStore;
   public synthesisStore: SynthesisStore;
   private embeddings: EmbeddingService;
   private useSkills: boolean;
-  private glmFallback: boolean;
+  private modelAttemptStore?: { close: () => Promise<void> };
 
   constructor(config: OrchestratorConfig) {
-    this.agent = new AIIntelAgent({
-      projectDir: config.projectDir
-    });
-
-    if (config.glmFallback) {
-      this.glm = new GLMClient();
-    }
+    this.agent = config.agent ?? null;
 
     if (config.pool) {
       this.pool = config.pool;
@@ -187,7 +224,24 @@ export class AIIntelOrchestrator {
     this.embeddings = new EmbeddingService(config.embeddingProvider || 'ollama');
 
     this.useSkills = config.useSkills !== false;
-    this.glmFallback = config.glmFallback || false;
+    this.modelAttemptStore = config.modelAttemptStore;
+  }
+
+  /**
+   * Release owned DB pools. CLI one-shots must call this; the long-lived
+   * scheduler must not, except on explicit shutdown.
+   */
+  async close(): Promise<void> {
+    if (!this.closing) {
+      this.closing = Promise.all([
+        this.contentStore.close(),
+        this.claimStore.close(),
+        this.synthesisStore.close(),
+        this.modelAttemptStore?.close(),
+        this.ownsPool ? this.pool.end() : Promise.resolve(),
+      ]).then(() => undefined);
+    }
+    await this.closing;
   }
 
   /**
@@ -198,24 +252,30 @@ export class AIIntelOrchestrator {
   async processBatch(rawContent: BatchContentItem[]): Promise<ProcessingResult> {
     console.log(`Processing batch of ${rawContent.length} items`);
 
-    // Collect ALL input DB content IDs (including items that will be filtered out)
+    // Collect ALL input DB content IDs so filtered-out/noise items are
+    // marked processed in the same transaction as claim writes (retry-safe).
     const allContentIds = extractBatchContentIds(rawContent);
 
     const filtered = await this.filterStage(rawContent);
     console.log(`Filtered to ${filtered.length} relevant items`);
 
-    const claims = await this.extractStage(filtered);
+    const extracted = await this.extractStage(filtered);
+    const claims = extracted.claims;
     console.log(`Extracted ${claims.length} claims`);
 
     const enriched = await this.enrichStage(claims);
 
-    await this.storeResults(filtered, enriched, allContentIds);
+    const storedCount = await this.storeResults(filtered, enriched, allContentIds);
 
     return {
       processed: rawContent.length,
       relevant: filtered.length,
-      claimsExtracted: claims.length,
-      timestamp: new Date()
+      claimsExtracted: storedCount,
+      timestamp: new Date(),
+      agentOutputs: extracted.agentOutputs,
+      admittedClaims: extracted.admittedClaims,
+      rejectedClaims: extracted.agentOutputs - storedCount,
+      persistedClaims: storedCount,
     };
   }
 
@@ -226,16 +286,19 @@ export class AIIntelOrchestrator {
     const {
       lookbackDays = 7,
       topics = null,
-      generateDigest = true
+      generateDigest = true,
     } = options;
 
     const recentClaims = await this.claimStore.getRecent(lookbackDays);
     const byTopic = this.groupByTopic(recentClaims);
+    const requested = topics == null ? null : uniqueCanonicalTopics(topics);
 
     const syntheses: TopicSynthesis[] = [];
 
-    for (const [topic, claims] of Object.entries(byTopic)) {
-      if (topics && !topics.includes(topic)) continue;
+    for (const topic of CANONICAL_TOPICS) {
+      const claims = byTopic[topic] ?? [];
+      if (claims.length === 0) continue;
+      if (requested && !requested.includes(topic)) continue;
       const synthesis = await this.synthesizeTopic(topic, claims);
       syntheses.push(synthesis);
     }
@@ -244,7 +307,15 @@ export class AIIntelOrchestrator {
 
     let digest: string | null = null;
     if (generateDigest) {
+      if (!this.agent) {
+        throw new Error('Pipeline agent is required for digest');
+      }
       digest = await this.agent.generateDigest(syntheses, hypeAssessment);
+      const normalized = normalizeDigestMarkdown(digest);
+      if (normalized.unsupported) {
+        throw new Error('digest must be nonblank markdown');
+      }
+      digest = normalized.markdown;
     }
 
     await this.synthesisStore.save({
@@ -252,7 +323,7 @@ export class AIIntelOrchestrator {
       lookbackDays,
       syntheses,
       hypeAssessment,
-      digest
+      digest,
     });
 
     return { syntheses, hypeAssessment, digest };
@@ -270,14 +341,16 @@ export class AIIntelOrchestrator {
       console.log(`  Pre-filtered ${skipped} noise items (RTs, short, link-only)`);
     }
 
-    if (this.useSkills) {
-      // Process in batches of 20 (Agent SDK prompt limit)
+    if (this.agent) {
+      // Process in batches of 20 (provider prompt limit)
       const BATCH_SIZE = 20;
       const allFiltered: FilteredContent[] = [];
 
       for (let i = 0; i < preFiltered.length; i += BATCH_SIZE) {
         const batch = preFiltered.slice(i, i + BATCH_SIZE);
-        console.log(`  Filtering batch ${Math.floor(i / BATCH_SIZE) + 1}/${Math.ceil(preFiltered.length / BATCH_SIZE)} (${batch.length} items)`);
+        console.log(
+          `  Filtering batch ${Math.floor(i / BATCH_SIZE) + 1}/${Math.ceil(preFiltered.length / BATCH_SIZE)} (${batch.length} items)`
+        );
 
         const result = await this.agent.filterContent(batch);
         const filtered = this.applyFilterResults(batch, result);
@@ -285,95 +358,158 @@ export class AIIntelOrchestrator {
       }
 
       return allFiltered;
-    } else if (this.glm && this.glmFallback) {
-      return this.filterWithGLM(preFiltered);
+    } else if (this.useSkills) {
+      throw new Error('Pipeline agent is required');
     } else {
-      return preFiltered.map(c => ({
+      return preFiltered.map((c) => ({
         ...c,
         relevance: 1.0,
         topic: 'general' as const,
         contentType: 'opinion' as const,
-        authorCategory: 'unknown' as const,
+        authorCategory: normalizeAuthorRole('unknown'),
         isSubstantive: true,
-        brief: ''
+        brief: '',
       }));
     }
   }
 
-  private async filterWithGLM(content: BatchContentItem[]): Promise<FilteredContent[]> {
-    const BATCH_SIZE = 20;
-    const results: FilteredContent[] = [];
+  private applyFilterResults(content: BatchContentItem[], result: unknown): FilteredContent[] {
+    const container =
+      result && typeof result === 'object' ? (result as { assessments?: unknown }) : {};
+    const assessments = Array.isArray(container.assessments)
+      ? (container.assessments as RawFilterAssessment[])
+      : [];
 
-    for (let i = 0; i < content.length; i += BATCH_SIZE) {
-      const batch = content.slice(i, i + BATCH_SIZE);
-      const prompt = FILTER_PROMPT(batch);
-
-      const response = await this.glm!.complete({
-        messages: [{ role: 'user', content: prompt }],
-        temperature: 0.1,
-        responseFormat: { type: 'json_object' }
-      });
-
-      const parsed: unknown = JSON.parse(response.content);
-      const filtered = this.applyFilterResults(batch, parsed);
-      results.push(...filtered);
+    const byIndex = new Map<number, RawFilterAssessment>();
+    for (let i = 0; i < assessments.length; i++) {
+      const a = assessments[i];
+      if (!a || typeof a !== 'object') continue;
+      const explicitIdx =
+        typeof a.idx === 'number'
+          ? a.idx
+          : typeof a.itemIndex === 'number'
+            ? a.itemIndex
+            : i;
+      if (!byIndex.has(explicitIdx)) {
+        byIndex.set(explicitIdx, a);
+      }
     }
 
-    return results;
-  }
+    const output: FilteredContent[] = [];
+    for (let idx = 0; idx < content.length; idx++) {
+      const assessment = byIndex.get(idx);
+      if (!assessment) continue;
+      const relevance = clampScore(assessment.relevance, -1);
+      if (relevance < MIN_RELEVANCE_THRESHOLD) continue;
 
-  private applyFilterResults(content: BatchContentItem[], result: unknown): FilteredContent[] {
-    return applyFilterAssessments(content, result);
+      output.push({
+        ...content[idx],
+        relevance,
+        topic: normalizeTopic(assessment.topic),
+        contentType: normalizeContentType(assessment.contentType),
+        authorCategory: normalizeAuthorRole(assessment.authorCategory),
+        isSubstantive: assessment.isSubstantive !== false,
+        brief: typeof assessment.brief === 'string' ? assessment.brief : '',
+      });
+    }
+
+    return output;
   }
 
   // ============================================================================
   // STAGE 2: EXTRACT
   // ============================================================================
 
-  private async extractStage(content: FilteredContent[]): Promise<EnrichedPipelineClaim[]> {
-    if (this.useSkills) {
-      // Process in batches of 10 (Agent SDK prompt limit for deeper extraction)
+  private async extractStage(content: FilteredContent[]): Promise<{
+    claims: EnrichedPipelineClaim[];
+    agentOutputs: number;
+    admittedClaims: number;
+  }> {
+    if (this.agent) {
+      // Process in batches of 10 (provider prompt limit for deeper extraction)
       const BATCH_SIZE = 10;
       const allClaims: EnrichedPipelineClaim[] = [];
+      let agentOutputs = 0;
 
       for (let i = 0; i < content.length; i += BATCH_SIZE) {
         const batch = content.slice(i, i + BATCH_SIZE);
-        console.log(`  Extracting batch ${Math.floor(i / BATCH_SIZE) + 1}/${Math.ceil(content.length / BATCH_SIZE)} (${batch.length} items)`);
+        console.log(
+          `  Extracting batch ${Math.floor(i / BATCH_SIZE) + 1}/${Math.ceil(content.length / BATCH_SIZE)} (${batch.length} items)`
+        );
 
         const result = await this.agent.extractClaims(batch);
+        const rawClaims = Array.isArray(result?.claims) ? result.claims : [];
+        agentOutputs +=
+          typeof result?.agentOutputs === 'number' ? result.agentOutputs : rawClaims.length;
         const claims = this.normalizeClaimResults(result);
         allClaims.push(...claims);
       }
 
-      return allClaims;
-    } else {
-      return this.extractDirect(content);
+      return {
+        claims: allClaims,
+        agentOutputs,
+        admittedClaims: allClaims.length,
+      };
     }
+
+    if (this.useSkills) {
+      throw new Error('Pipeline agent is required');
+    }
+
+    const claims = this.extractDirect(content);
+    return { claims, agentOutputs: 0, admittedClaims: claims.length };
   }
 
   private extractDirect(content: FilteredContent[]): EnrichedPipelineClaim[] {
-    return content.map(item => ({
-      id: randomUUID(),
-      contentId: typeof item.id === 'number' ? item.id : undefined,
-      claimText: extractContentText(item as ContentInputLike).slice(0, 500),
-      claimType: 'opinion' as const,
-      topic: item.topic || 'general',
-      stance: 'neutral' as const,
-      bullishness: 0.5,
-      confidence: 0.5,
-      timeframe: null,
-      evidenceProvided: 'weak' as const,
-      quoteworthiness: 0.3,
-      relatedTo: [],
-      author: item.author,
-      authorCategory: item.authorCategory || 'unknown',
-      sourceUrl: item.url,  // Used to link back to content during storage
-      extractedAt: new Date()
-    }));
+    if (content.length === 0) return [];
+    throw new Error('Claim extraction is disabled; refusing to fabricate claims');
   }
 
   private normalizeClaimResults(result: unknown): EnrichedPipelineClaim[] {
-    return normalizeClaimRecords(result, () => randomUUID());
+    const claims: EnrichedPipelineClaim[] = [];
+    const claimsArray: RawExtractedClaimLike[] = Array.isArray(result)
+      ? (result as RawExtractedClaimLike[])
+      : result && typeof result === 'object' && Array.isArray((result as { claims?: unknown }).claims)
+        ? ((result as { claims: RawExtractedClaimLike[] }).claims)
+        : [];
+
+    for (const claim of claimsArray) {
+      if (!claim || typeof claim !== 'object') continue;
+      const preserved = topicPreservation(claim.topic);
+      const claimText =
+        typeof claim.claimText === 'string'
+          ? claim.claimText
+          : typeof claim.text === 'string'
+            ? claim.text
+            : '';
+      claims.push({
+        id: randomUUID(),
+        contentId:
+          typeof claim.contentId === 'number' && Number.isFinite(claim.contentId)
+            ? claim.contentId
+            : undefined,
+        claimText,
+        claimType: normalizeClaimType(claim.claimType),
+        topic: preserved.topic,
+        rawTopic: preserved.rawTopic,
+        stance: normalizeStance(claim.stance),
+        bullishness: clampScore(claim.bullishness, 0.5),
+        confidence: clampScore(claim.confidence, 0.5),
+        timeframe: normalizeTimeframe(claim.timeframe),
+        targetEntity: typeof claim.targetEntity === 'string' ? claim.targetEntity : undefined,
+        evidenceProvided: normalizeEvidenceQuality(claim.evidenceProvided),
+        quoteworthiness: clampScore(claim.quoteworthiness, 0.3),
+        relatedTo: Array.isArray(claim.relatedTo)
+          ? claim.relatedTo.filter((r): r is string => typeof r === 'string')
+          : [],
+        authorCategory: normalizeAuthorRole(claim.authorCategory),
+        sourceUrl: typeof claim.sourceUrl === 'string' ? claim.sourceUrl : undefined,
+        extractedAt: new Date(),
+        originalQuote: typeof claim.originalQuote === 'string' ? claim.originalQuote : undefined,
+      });
+    }
+
+    return claims;
   }
 
   // ============================================================================
@@ -386,13 +522,15 @@ export class AIIntelOrchestrator {
     const CONCURRENCY = 5;
     for (let i = 0; i < claims.length; i += CONCURRENCY) {
       const batch = claims.slice(i, i + CONCURRENCY);
-      await Promise.all(batch.map(async (claim) => {
-        try {
-          claim.embedding = await this.embeddings.embed(claim.claimText);
-        } catch (e) {
-          console.warn(`Failed to embed claim: ${e}`);
-        }
-      }));
+      await Promise.all(
+        batch.map(async (claim) => {
+          try {
+            claim.embedding = await this.embeddings.embed(claim.claimText);
+          } catch (e) {
+            console.warn(`Failed to embed claim: ${e}`);
+          }
+        })
+      );
     }
     return claims;
   }
@@ -404,10 +542,10 @@ export class AIIntelOrchestrator {
   private async storeResults(
     filtered: FilteredContent[],
     claims: EnrichedPipelineClaim[],
-    additionalProcessedIds: number[] = []
-  ): Promise<void> {
-    if (filtered.length === 0 && claims.length === 0 && additionalProcessedIds.length === 0) {
-      return;
+    allInputContentIds: number[] = []
+  ): Promise<number> {
+    if (filtered.length === 0 && claims.length === 0 && allInputContentIds.length === 0) {
+      return 0;
     }
 
     // Content, claims (with embeddings), and processed_at marks for ALL batch
@@ -418,18 +556,35 @@ export class AIIntelOrchestrator {
     try {
       await client.query('BEGIN');
 
+      // Map from content external IDs to database IDs for this transaction.
       const contentIdMap = new Map<string, number>();
-      const urlToContentId = new Map<string, number>();
-      const processedIdSet = new Set<number>(additionalProcessedIds);
+      const processedIdSet = new Set<number>(allInputContentIds);
+      // Authoritative provenance for each content id resolved in this txn.
+      // Claims may only inherit URL/author from entries here — never invent.
+      const contentProvenance = new Map<number, ContentProvenance>();
+
+      const recordProvenance = (contentId: number, item: FilteredDbItem) => {
+        const url = nonBlank(item.url) ?? nonBlank(item.source_url);
+        const sourceIdentifier =
+          nonBlank(item.source_identifier) ??
+          nonBlank(item.sourceIdentifier) ??
+          nonBlank(item.identifier);
+        const authorName = nonBlank(item.author_name) ?? nonBlank(item.authorName);
+        const author = nonBlank(item.author);
+        const authorCategory = nonBlank(item.authorCategory) ?? nonBlank(item.author_category);
+        contentProvenance.set(contentId, {
+          url,
+          sourceIdentifier,
+          authorName,
+          author,
+          authorCategory,
+          contentText: sourceTextOf(item),
+        });
+      };
 
       // First, store all content and collect their database IDs
       for (const item of filtered) {
-        const dbItem = item as FilteredContent & {
-          source_id?: number;
-          external_id?: string;
-          content_text?: string;
-          published_at?: Date | string;
-        };
+        const dbItem = item as FilteredDbItem;
 
         const publishedAt =
           item.publishedAt instanceof Date
@@ -440,9 +595,15 @@ export class AIIntelOrchestrator {
 
         // If content already has a database ID, use it directly (from getRecent/getUnprocessed)
         if (typeof item.id === 'number' && item.id > 0) {
-          const externalId = dbItem.external_id || `${item.source}_${publishedAt.getTime()}`;
+          const externalId = normalizeExternalId(
+            String(dbItem.external_id ?? '').trim() || `${item.source}_${publishedAt.getTime()}`
+          );
           contentIdMap.set(externalId, item.id);
-          if (item.url) urlToContentId.set(item.url, item.id);
+          recordProvenance(item.id, {
+            ...dbItem,
+            url: item.url ?? dbItem.url,
+            author: item.author ?? dbItem.author,
+          });
           processedIdSet.add(item.id);
           continue;
         }
@@ -454,50 +615,80 @@ export class AIIntelOrchestrator {
           continue;
         }
 
-        const externalId =
-          typeof item.id === 'string' && item.id
-            ? item.id
-            : `${item.source}_${publishedAt.getTime()}`;
-        const contentId = await this.contentStore.upsert({
-          sourceId,
-          externalId,
-          url: item.url,
-          title: item.title,
-          contentText: extractContentText(dbItem),
-          contentType: item.sourceType,
-          author: item.author,
-          publishedAt,
-          metadata: item.metadata,
-        }, client);
+        const externalId = normalizeExternalId(
+          (typeof item.id === 'string' ? item.id : '').trim() ||
+            `${item.source}_${publishedAt.getTime()}`
+        );
+        const contentId = await this.contentStore.upsert(
+          {
+            sourceId,
+            externalId,
+            url: item.url,
+            title: item.title,
+            contentText: extractContentText(dbItem),
+            contentType: item.sourceType,
+            author: item.author,
+            publishedAt,
+            metadata: item.metadata,
+          },
+          client
+        );
         contentIdMap.set(externalId, contentId);
-        if (item.url) urlToContentId.set(item.url, contentId);
+        recordProvenance(contentId, {
+          ...dbItem,
+          url: item.url,
+          author: item.author,
+          // Fresh inserts: source identity is the content author handle when
+          // the join row is not present; never synthesize a URL.
+          source_identifier:
+            dbItem.source_identifier || dbItem.sourceIdentifier || dbItem.identifier || item.author,
+          author_name: dbItem.author_name || dbItem.authorName,
+        });
         processedIdSet.add(contentId);
-      }
-
-      // Mark all processed content (both relevant and filtered-out noise) atomically
-      const allProcessedIds = Array.from(processedIdSet);
-      if (allProcessedIds.length > 0) {
-        await this.contentStore.markProcessed(allProcessedIds, client);
       }
 
       // The set of content IDs actually stored in this batch. A claim may only
       // be attributed to one of these.
       const validContentIds = new Set(contentIdMap.values());
 
+      let storedCount = 0;
+
       // Now store claims with proper contentId references AND embeddings
       for (const claim of claims) {
-        const contentId = resolveClaimAttribution(
-          claim,
-          urlToContentId,
-          contentIdMap,
-          validContentIds
-        );
+        // Resolve only from the server-selected numeric contentId. Model
+        // sourceUrl must not reparent evidence onto another batch item.
+        const contentId = typeof claim.contentId === 'number' ? claim.contentId : undefined;
 
-        // Only accept a reference we actually stored. Never guess an attribution.
-        if (contentId === null) {
-          console.warn(`Dropping claim with unresolved content reference: "${claim.claimText?.slice(0, 50)}..."`);
+        // Only accept a reference we actually stored. Never guess an attribution:
+        // for a provenance-driven system, a claim linked to the wrong source is
+        // far worse than a dropped claim.
+        if (!contentId || !validContentIds.has(contentId)) {
+          console.warn('Dropping claim: unresolved content record');
           continue;
         }
+
+        const prov = contentProvenance.get(contentId);
+        const originalQuote =
+          typeof claim.originalQuote === 'string' ? claim.originalQuote.trim() : '';
+        if (!originalQuote) {
+          console.warn('Dropping claim: missing originalQuote');
+          continue;
+        }
+        // Validate against the exact resolved batch item, never arbitrary sourceUrl.
+        const sourceText = prov?.contentText ?? '';
+        if (!sourceText.includes(originalQuote)) {
+          console.warn('Dropping claim: originalQuote not found in source');
+          continue;
+        }
+
+        // Derive source identity only from resolved selected-content provenance.
+        // Model-supplied sourceUrl/author/authorCategory cannot reparent evidence.
+        const sourceUrl = nonBlank(prov?.url);
+        const author =
+          nonBlank(prov?.sourceIdentifier) ??
+          nonBlank(prov?.authorName) ??
+          nonBlank(prov?.author);
+        const authorCategory = nonBlank(prov?.authorCategory) ?? claim.authorCategory;
 
         const record: EnrichedClaim = {
           id: claim.id,
@@ -505,6 +696,7 @@ export class AIIntelOrchestrator {
           claimText: claim.claimText,
           claimType: claim.claimType,
           topic: claim.topic,
+          rawTopic: claim.rawTopic,
           stance: claim.stance,
           bullishness: claim.bullishness,
           confidence: claim.confidence,
@@ -513,19 +705,28 @@ export class AIIntelOrchestrator {
           evidenceProvided: claim.evidenceProvided,
           quoteworthiness: claim.quoteworthiness,
           relatedTo: claim.relatedTo,
-          originalQuote: claim.originalQuote,
-          author: claim.author,
-          authorCategory: claim.authorCategory,
-          sourceUrl: claim.sourceUrl,
+          originalQuote,
+          author,
+          authorCategory,
+          sourceUrl,
           extractedAt: claim.extractedAt,
           embedding: claim.embedding,
           relatedClaims: claim.relatedClaims,
           potentialContradictions: claim.potentialContradictions,
         };
         await this.claimStore.upsert(record, client);
+        storedCount += 1;
+      }
+
+      // Mark ALL input content IDs (including filtered-out noise) only after
+      // claim writes succeed — still inside the same transaction.
+      const processedIds = [...processedIdSet];
+      if (processedIds.length > 0) {
+        await this.contentStore.markProcessed(processedIds, client);
       }
 
       await client.query('COMMIT');
+      return storedCount;
     } catch (e) {
       try {
         await client.query('ROLLBACK');
@@ -546,41 +747,35 @@ export class AIIntelOrchestrator {
   private groupByTopic<T extends { topic?: string }>(claims: T[]): Record<string, T[]> {
     const groups: Record<string, T[]> = {};
     for (const claim of claims) {
-      const topic = claim.topic || 'general';
+      const topic = normalizeTopic(claim.topic);
       if (!groups[topic]) groups[topic] = [];
       groups[topic].push(claim);
     }
     return groups;
   }
 
-  private async synthesizeTopic(topic: string, claims: ClaimLike[]): Promise<TopicSynthesis> {
+  private async synthesizeTopic(topic: string, claims: unknown[]): Promise<TopicSynthesis> {
+    if (!this.agent) {
+      throw new Error('Pipeline agent is required for synthesis');
+    }
     const result = await this.agent.synthesize(claims, topic);
-
-    return {
-      topic,
-      claimCount: claims.length, // Include for balanced digest coverage
-      labConsensus: result.labConsensus || '',
-      criticConsensus: result.criticConsensus || '',
-      agreements: result.agreements || [],
-      disagreements: result.disagreements || [],
-      emergingNarratives: result.emergingNarratives || [],
-      predictions: result.predictions || [],
-      evidenceQuality: result.evidenceQuality ?? 0.5,
-      hypeDelta: result.hypeDelta || { delta: 0, labSentiment: 0.5, criticSentiment: 0.5, confidence: 0 },
-      synthesisNarrative: result.synthesisNarrative || ''
-    };
+    const canonical = toCanonicalTopicSynthesis(result, { topic, claimCount: claims.length });
+    if (canonical.unsupported) {
+      throw new ModelRoutingError('schema');
+    }
+    return canonical;
   }
 
   private async generateHypeAssessment(syntheses: TopicSynthesis[]): Promise<HypeAssessment> {
-    const result = (await this.agent.useSkill('hype-assessment', { syntheses })) as Partial<HypeAssessment>;
-
-    return {
-      overhypedTopics: result.overhypedTopics || [],
-      underhypedTopics: result.underhypedTopics || [],
-      accuratelyAssessedTopics: result.accuratelyAssessedTopics || [],
-      overallFieldSentiment: result.overallFieldSentiment ?? 0.5,
-      summary: result.summary || ''
-    };
+    if (!this.agent) {
+      throw new Error('Pipeline agent is required for hype assessment');
+    }
+    const result = await this.agent.useSkill('hype-assessment', { syntheses });
+    const parsed = HypeAssessmentSchema.safeParse(result);
+    if (!parsed.success) {
+      throw new ModelRoutingError('schema');
+    }
+    return parsed.data as HypeAssessment;
   }
 
   // ============================================================================
@@ -594,26 +789,23 @@ export class AIIntelOrchestrator {
     // Skills and agents are loaded on demand by the agent SDK
   }
 
-  async close(): Promise<void> {
-    if (this.ownsPool) {
-      await this.pool.end();
-    }
-  }
-
   async listSkills(): Promise<string[]> {
-    return this.agent.listSkills();
+    return [];
   }
 
   async listAgents(): Promise<string[]> {
-    return this.agent.listAgents();
+    return [];
   }
 
   async useSkill(skillName: string, input: unknown): Promise<unknown> {
+    if (!this.agent) {
+      throw new Error('Pipeline agent is required');
+    }
     return this.agent.useSkill(skillName, input);
   }
 
-  async spawnSubagent(agentName: string, task: string): Promise<unknown> {
-    return this.agent.spawnSubagent(agentName, task);
+  async spawnSubagent(_agentName: string, _task: string): Promise<unknown> {
+    throw new Error('Subagents are not available on the production pipeline agent');
   }
 }
 
@@ -621,7 +813,6 @@ export class AIIntelOrchestrator {
 // EXPORTS
 // ============================================================================
 
-export { AIIntelAgent, GLMClient, ZAI_CONFIG } from './agent-sdk-wrapper';
 export { ContentStore, ClaimStore, SynthesisStore } from './storage';
 export { EmbeddingService } from './embeddings';
 export { AIIntelFetcher, seedSources } from './fetcher';
