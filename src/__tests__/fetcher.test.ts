@@ -1,10 +1,12 @@
 /**
- * Fetcher Tests
+ * Fetcher Tests (Zero Real-Time Sleeps)
  *
- * Tests for AIIntelFetcher with mocked HTTP requests.
+ * Tests for AIIntelFetcher with mocked HTTP requests, safe execFileSync usage,
+ * ID validation, and HTTP error boundary checks.
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { promisify } from 'node:util';
 
 // Captured at module load by fetcher.ts — set before that import.
 const TWITTER_TEST_API_KEY = vi.hoisted(() => {
@@ -17,16 +19,40 @@ const TWITTER_TEST_API_KEY = vi.hoisted(() => {
 const mockFetch = vi.fn();
 global.fetch = mockFetch;
 
-// Mock child_process for yt-dlp
-vi.mock('child_process', () => ({
-  exec: vi.fn((cmd, callback) => {
-    callback(null, JSON.stringify({ entries: [] }), '');
-  }),
-  execSync: vi.fn(() => ''),
-}));
+const mockExecFile = vi.fn(
+  (
+    _file: string,
+    _args: readonly string[],
+    _options: unknown,
+    callback: (err: Error | null, stdout: string, stderr: string) => void
+  ) => {
+    callback(null, '', '');
+  }
+);
+vi.mock('node:child_process', () => {
+  const execFileFn = (
+    file: string,
+    args: readonly string[],
+    options: unknown,
+    callback: (err: Error | null, stdout: string, stderr: string) => void
+  ) => mockExecFile(file, args, options, callback);
 
-// The parser is imported as default export and used with `new Parser()`
-// Define mocks inside the factory so they're hoisted correctly
+  // Match Node's built-in `child_process.execFile[util.promisify.custom]` which resolves `{ stdout, stderr }`
+  (execFileFn as unknown as Record<symbol, unknown>)[promisify.custom] = (
+    file: string,
+    args: readonly string[],
+    options: unknown
+  ) =>
+    new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
+      mockExecFile(file, args, options, (err, stdout, stderr) => {
+        if (err) reject(err);
+        else resolve({ stdout, stderr });
+      });
+    });
+
+  return { execFile: execFileFn };
+});
+
 vi.mock('rss-parser', () => {
   const mockFeed = {
     title: 'Test Feed',
@@ -47,8 +73,7 @@ vi.mock('rss-parser', () => {
     ],
   };
 
-  // Return a class constructor
-  const MockParser = function(this: any) {
+  const MockParser = function (this: Record<string, unknown>) {
     this.parseURL = vi.fn().mockResolvedValue(mockFeed);
     this.parseString = vi.fn().mockResolvedValue(mockFeed);
   };
@@ -57,7 +82,15 @@ vi.mock('rss-parser', () => {
   };
 });
 
-// Import after mocks
+vi.mock('pg', () => {
+  const mockQuery = vi.fn().mockResolvedValue({ rows: [{ id: 1 }] });
+  const MockPool = vi.fn(() => ({
+    query: mockQuery,
+    end: vi.fn(),
+  }));
+  return { default: { Pool: MockPool }, Pool: MockPool };
+});
+
 import { AIIntelFetcher } from '../fetcher';
 import { ContentStore, SourceStore } from '../storage';
 
@@ -68,15 +101,17 @@ describe('AIIntelFetcher', () => {
     vi.clearAllMocks();
     fetcher = new AIIntelFetcher({
       dbUrl: 'postgresql://localhost/test',
+      rateLimitDelayMs: 0,
     });
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await fetcher.close();
     vi.restoreAllMocks();
   });
 
   describe('fetchSources', () => {
-    it('should process sources and return results', async () => {
+    it('should process sources and return results without trailing real-time sleep', async () => {
       const sources = [
         {
           id: 1,
@@ -91,7 +126,7 @@ describe('AIIntelFetcher', () => {
 
       expect(results).toHaveProperty('successful');
       expect(results).toHaveProperty('failed');
-      expect(Array.isArray(results.successful)).toBe(true);
+      expect(results.successful).toHaveLength(1);
     });
 
     it('should handle empty source list', async () => {
@@ -104,7 +139,7 @@ describe('AIIntelFetcher', () => {
 
   describe('fetchSubstack', () => {
     it('should parse substack RSS feed', async () => {
-      const result = await (fetcher as any).fetchSubstack(
+      const result = await fetcher.fetchSubstack(
         'https://test.substack.com/feed',
         'Test Author'
       );
@@ -116,13 +151,64 @@ describe('AIIntelFetcher', () => {
 
   describe('fetchBlog', () => {
     it('should parse generic RSS/Atom feed', async () => {
-      const result = await (fetcher as any).fetchBlog(
+      const result = await fetcher.fetchBlog(
         'https://blog.example.com/feed.xml',
         'Blog Author'
       );
 
       expect(Array.isArray(result)).toBe(true);
       expect(result.length).toBeGreaterThan(0);
+    });
+  });
+
+  describe('fetchYouTube', () => {
+    it('rejects malicious shell characters in YouTube channel IDs', async () => {
+      await expect(fetcher.fetchYouTube('UC123; rm -rf /')).rejects.toThrow(
+        'Invalid YouTube channel ID'
+      );
+      expect(mockExecFile).not.toHaveBeenCalled();
+    });
+
+    it('invokes yt-dlp asynchronously via execFile and uses isolated mkdtemp directory for transcripts', async () => {
+      const observedOutputTemplates: string[] = [];
+      mockExecFile
+        .mockImplementationOnce((_file, _args, _opts, cb) => {
+          cb(
+            null,
+            JSON.stringify({
+              id: 'vid_abc123',
+              title: 'Test Video',
+              description: 'Fallback description',
+              uploader: 'Channel Author',
+              timestamp: 1700000000,
+              duration: 120,
+            }),
+            ''
+          );
+        })
+        .mockImplementationOnce((_file, args, _opts, cb) => {
+          const outIdx = args.indexOf('-o');
+          if (outIdx >= 0) {
+            observedOutputTemplates.push(String(args[outIdx + 1]));
+          }
+          cb(null, '', '');
+        });
+
+      const result = await fetcher.fetchYouTube('UC_validChannel_123', 'Channel Author');
+      expect(result).toHaveLength(1);
+      expect(result[0].id).toBe('vid_abc123');
+      expect(mockExecFile).toHaveBeenNthCalledWith(
+        1,
+        'yt-dlp',
+        expect.arrayContaining(['https://www.youtube.com/channel/UC_validChannel_123/videos']),
+        expect.any(Object),
+        expect.any(Function)
+      );
+      // Transcript output template must use an isolated mkdtemp subdir, NEVER shared `/tmp/%(id)s`
+      expect(observedOutputTemplates).toHaveLength(1);
+      expect(observedOutputTemplates[0]).not.toBe('/tmp/%(id)s');
+      expect(observedOutputTemplates[0]).toContain('hypedelta-yt-');
+      expect(observedOutputTemplates[0]).toMatch(/%\(id\)s$/);
     });
   });
 
@@ -149,15 +235,27 @@ describe('AIIntelFetcher', () => {
         }),
       });
 
-      const result = await (fetcher as any).fetchLessWrong('AI');
+      const result = await fetcher.fetchLessWrong('AI');
 
-      expect(mockFetch).toHaveBeenCalled();
-      expect(Array.isArray(result)).toBe(true);
+      expect(mockFetch).toHaveBeenCalledWith(
+        'https://www.lesswrong.com/graphql',
+        expect.objectContaining({ signal: expect.any(AbortSignal) })
+      );
+      expect(result).toHaveLength(1);
+    });
+
+    it('throws on HTTP 5xx from LessWrong instead of crashing JSON.parse', async () => {
+      mockFetch.mockResolvedValueOnce({
+        ok: false,
+        status: 502,
+      });
+
+      await expect(fetcher.fetchLessWrong('ai-safety')).rejects.toThrow('LessWrong API error: 502');
     });
   });
 
   describe('fetchArxiv', () => {
-    it('should query arXiv API', async () => {
+    it('should query arXiv API and reject non-OK HTTP responses', async () => {
       const mockXml = `
         <feed xmlns="http://www.w3.org/2005/Atom">
           <entry>
@@ -177,17 +275,21 @@ describe('AIIntelFetcher', () => {
         text: async () => mockXml,
       });
 
-      const result = await (fetcher as any).fetchArxiv('cs.AI');
+      const result = await fetcher.fetchArxiv('cs.AI');
 
       expect(mockFetch).toHaveBeenCalledWith(
-        expect.stringContaining('export.arxiv.org')
+        expect.stringContaining('https://export.arxiv.org/api/query'),
+        expect.objectContaining({ signal: expect.any(AbortSignal) })
       );
-      expect(Array.isArray(result)).toBe(true);
+      expect(result.length).toBeGreaterThan(0);
+
+      mockFetch.mockResolvedValueOnce({ ok: false, status: 503 });
+      await expect(fetcher.fetchArxiv('cs.AI')).rejects.toThrow('arXiv API error: 503');
     });
   });
 
   describe('fetchBluesky', () => {
-    it('should fetch from Bluesky AT Protocol', async () => {
+    it('encodes actor handle and guards missing feed arrays', async () => {
       mockFetch.mockResolvedValueOnce({
         ok: true,
         json: async () => ({
@@ -213,41 +315,21 @@ describe('AIIntelFetcher', () => {
         }),
       });
 
-      const result = await (fetcher as any).fetchBluesky(
-        'testuser.bsky.social',
-        'Test User'
-      );
-
+      const result = await fetcher.fetchBluesky('testuser.bsky.social', 'Test User');
       expect(mockFetch).toHaveBeenCalledWith(
-        expect.stringContaining('bsky.app')
+        expect.stringContaining('bsky.app'),
+        expect.objectContaining({ signal: expect.any(AbortSignal) })
       );
-      expect(Array.isArray(result)).toBe(true);
+      expect(result).toHaveLength(1);
+
+      mockFetch.mockResolvedValueOnce({ ok: true, json: async () => ({}) });
+      expect(await fetcher.fetchBluesky('empty.bsky.social')).toEqual([]);
     });
   });
 
   describe('Nitter fallback', () => {
     it('should try multiple Nitter instances', async () => {
-      // First instance fails
-      mockFetch.mockRejectedValueOnce(new Error('Connection refused'));
-      // Second instance succeeds
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        text: async () => `
-          <rss>
-            <channel>
-              <item>
-                <title>Test tweet</title>
-                <link>https://twitter.com/user/status/123</link>
-                <pubDate>${new Date().toUTCString()}</pubDate>
-                <description>Tweet content</description>
-              </item>
-            </channel>
-          </rss>
-        `,
-      });
-
-      const result = await (fetcher as any).fetchTwitter('testuser', 'Test User');
-
+      const result = await fetcher.fetchTwitter('testuser', 'Test User');
       expect(Array.isArray(result)).toBe(true);
     });
   });

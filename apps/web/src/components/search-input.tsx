@@ -20,50 +20,60 @@ export function SearchInput({
   const router = useRouter();
   const searchParams = useSearchParams();
   const [isPending, startTransition] = useTransition();
-  const [value, setValue] = useState(searchParams.get(paramName) || "");
 
-  // Sync with URL on mount and when searchParams change
-  useEffect(() => {
-    setValue(searchParams.get(paramName) || "");
-  }, [searchParams, paramName]);
+  const urlValue = searchParams.get(paramName) || "";
+  const [draft, setDraft] = useState<{ baseUrlValue: string; value: string }>({
+    baseUrlValue: urlValue,
+    value: urlValue,
+  });
 
-  // Debounced URL update
+  // Derive controlled input value cleanly without calling setState inside an effect
+  const value = draft.baseUrlValue === urlValue ? draft.value : urlValue;
+
   const updateUrl = useCallback(
     (newValue: string) => {
-      const params = new URLSearchParams(searchParams.toString());
+      const normalized = newValue.trim();
+      const current = (searchParams.get(paramName) || "").trim();
+      // Only navigate when the query actually changed so mounting /claims?page=3
+      // never resets pagination back to page 1.
+      if (normalized === current) return;
 
-      if (newValue.trim()) {
-        params.set(paramName, newValue.trim());
+      const params = new URLSearchParams(searchParams.toString());
+      if (normalized) {
+        params.set(paramName, normalized);
       } else {
         params.delete(paramName);
       }
 
-      // Reset pagination when searching
+      // Reset pagination when the search query changes
       params.delete("page");
 
+      const queryString = params.toString();
       startTransition(() => {
-        router.push(`?${params.toString()}`, { scroll: false });
+        router.push(queryString ? `?${queryString}` : "?", { scroll: false });
       });
     },
     [router, searchParams, paramName]
   );
 
-  // Debounce effect
+  // Debounce URL updates strictly when value diverges from URL
   useEffect(() => {
+    if (value.trim() === urlValue.trim()) return;
     const timeoutId = setTimeout(() => {
       updateUrl(value);
     }, 300);
 
     return () => clearTimeout(timeoutId);
-  }, [value, updateUrl]);
+  }, [value, urlValue, updateUrl]);
 
   const handleClear = () => {
-    setValue("");
+    setDraft({ baseUrlValue: urlValue, value: "" });
     const params = new URLSearchParams(searchParams.toString());
     params.delete(paramName);
     params.delete("page");
+    const queryString = params.toString();
     startTransition(() => {
-      router.push(`?${params.toString()}`, { scroll: false });
+      router.push(queryString ? `?${queryString}` : "?", { scroll: false });
     });
   };
 
@@ -74,7 +84,7 @@ export function SearchInput({
         type="text"
         placeholder={placeholder}
         value={value}
-        onChange={(e) => setValue(e.target.value)}
+        onChange={(e) => setDraft({ baseUrlValue: urlValue, value: e.target.value })}
         className="pl-9 pr-9"
       />
       {value && (

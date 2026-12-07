@@ -181,8 +181,49 @@ describe('AIIntelOrchestrator', () => {
       const statements = (pool.query as any).mock.calls.map((c: any[]) => c[0]);
       expect(statements).toContain('BEGIN');
       expect(statements).toContain('COMMIT');
-      // Claim is bound to the server-selected contentId, not a model sourceUrl.
+      // Claim is bound to the server-selected contentId (not a model sourceUrl)
+      // and is persisted WITH its embedding inside the same transaction.
       expect(statements.some((s: string) => s.includes('INSERT INTO extracted_claims'))).toBe(true);
+      expect(statements.some((s: string) => s.includes('INSERT INTO content_embeddings'))).toBe(true);
+    });
+
+    it('marks both relevant AND pre-filtered noise content processed atomically inside the transaction', async () => {
+      enableSkillsExtraction(orchestrator);
+      const pool = (orchestrator.contentStore as any).pool;
+      const batch = [
+        {
+          id: 10,
+          source: 'twitter',
+          sourceType: 'twitter' as const,
+          author: 'noisy',
+          content: 'RT @foo short noise',
+          publishedAt: new Date(),
+        },
+        {
+          id: 20,
+          source: 'twitter',
+          sourceType: 'twitter' as const,
+          author: 'researcher',
+          content: 'Substantive AI reasoning benchmark claim that passes the minimum length prefilter.',
+          url: 'https://example.com/20',
+          publishedAt: new Date(),
+        },
+      ];
+
+      await orchestrator.processBatch(batch);
+
+      const calls = (pool.query as any).mock.calls;
+      const beginIdx = calls.findIndex((c: any[]) => c[0] === 'BEGIN');
+      const commitIdx = calls.findIndex((c: any[]) => c[0] === 'COMMIT');
+      const markIndices = calls
+        .map((c: any[], idx: number) => (String(c[0]).includes('UPDATE content SET processed_at') ? idx : -1))
+        .filter((idx: number) => idx >= 0);
+
+      // Exactly ONE markProcessed call, strictly inside BEGIN..COMMIT, covering BOTH IDs 10 and 20
+      expect(markIndices).toHaveLength(1);
+      expect(markIndices[0]).toBeGreaterThan(beginIdx);
+      expect(markIndices[0]).toBeLessThan(commitIdx);
+      expect(calls[markIndices[0]][1][0]).toEqual(expect.arrayContaining([10, 20]));
     });
 
     it('rolls back and rethrows when a write fails', async () => {
@@ -205,7 +246,35 @@ describe('AIIntelOrchestrator', () => {
       expect(statements).toContain('BEGIN');
       expect(statements).toContain('ROLLBACK');
       expect(statements).not.toContain('COMMIT');
-      expect(client.release).toHaveBeenCalled();
+      expect(client.release).toHaveBeenCalledWith(undefined);
+    });
+
+    it('preserves original write error and destroys PG client when ROLLBACK also fails', async () => {
+      enableSkillsExtraction(orchestrator);
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const pool = (orchestrator.contentStore as any).pool;
+      const originalErr = new Error('primary write failure');
+      const rollbackErr = new Error('connection terminated during rollback');
+      const client = {
+        query: vi.fn().mockImplementation((sql: string) => {
+          if (sql.includes('INSERT INTO content')) {
+            return Promise.reject(originalErr);
+          }
+          if (sql === 'ROLLBACK') {
+            return Promise.reject(rollbackErr);
+          }
+          return Promise.resolve({ rows: [] });
+        }),
+        release: vi.fn(),
+      };
+      pool.connect.mockResolvedValueOnce(client);
+
+      // Must surface originalErr rather than masking it with rollbackErr!
+      await expect(orchestrator.processBatch(sampleContent())).rejects.toThrow('primary write failure');
+
+      // Must pass rollbackErr to client.release(...) so pg destroys the poisoned connection
+      expect(client.release).toHaveBeenCalledWith(rollbackErr);
+      errorSpy.mockRestore();
     });
 
     it('marks all input content IDs in the same transaction after claim writes', async () => {

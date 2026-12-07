@@ -3,9 +3,20 @@ import { notFound, redirect } from "next/navigation";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Breadcrumb } from "@/components/ui/breadcrumb";
-import { getClaims, getResearchers, getResearcherPredictions, RESEARCHER_PUBLIC_WINDOW_DAYS } from "@/lib/db";
+import {
+  getClaims,
+  getResearchers,
+  getResearcherPredictions,
+  RESEARCHER_PUBLIC_WINDOW_DAYS,
+} from "@/lib/db";
 import { claimDetailHref, researcherHref } from "@/lib/claim-href";
 import { isHttpUrlIdentifier } from "@hypedelta/researcher-identity";
+import {
+  classifyPredictionOutcome,
+  classifySentiment,
+  safeBullishness,
+  safeDecodePathSegment,
+} from "@hypedelta/core";
 import { Calendar, ExternalLink, MessageSquare, TrendingUp, Target } from "lucide-react";
 
 export const dynamic = "force-dynamic";
@@ -16,7 +27,10 @@ interface ResearcherPageProps {
 
 export default async function ResearcherPage({ params }: ResearcherPageProps) {
   const { handle } = await params;
-  const decodedHandle = decodeURIComponent(handle);
+  const decodedHandle = safeDecodePathSegment(handle);
+  if (!decodedHandle) {
+    notFound();
+  }
 
   const researchers = await getResearchers(RESEARCHER_PUBLIC_WINDOW_DAYS);
   const researcher = researchers.find(
@@ -46,7 +60,8 @@ export default async function ResearcherPage({ params }: ResearcherPageProps) {
     notFound();
   }
 
-  const bullishness = Number(researcher?.avg_bullishness) || 0.5;
+  const bullishness = safeBullishness(researcher?.avg_bullishness);
+  const sentiment = classifySentiment(bullishness);
   const predictionCount = Number(researcher?.prediction_count ?? predictions.length);
 
   // Group claims by topic (from the loaded page; headline count uses total)
@@ -61,9 +76,13 @@ export default async function ResearcherPage({ params }: ResearcherPageProps) {
     .sort((a, b) => b[1].length - a[1].length)
     .slice(0, 5);
 
+  const bullish = claims.filter((c) => classifySentiment(c.bullishness) === "bullish").length;
+  const bearish = claims.filter((c) => classifySentiment(c.bullishness) === "bearish").length;
+  const neutral = claims.length - bullish - bearish;
+  const totalForPct = claims.length || 1;
+
   return (
     <div className="w-full px-4 md:px-8 lg:px-12 py-8">
-      {/* Breadcrumb */}
       <Breadcrumb
         items={[
           { label: "Researchers", href: "/researchers" },
@@ -71,7 +90,6 @@ export default async function ResearcherPage({ params }: ResearcherPageProps) {
         ]}
       />
 
-      {/* Header */}
       <div className="mb-8">
         <div className="flex flex-wrap items-center gap-4 mb-2">
           <h1 className="text-3xl font-bold">{displayName}</h1>
@@ -141,10 +159,16 @@ export default async function ResearcherPage({ params }: ResearcherPageProps) {
             <CardTitle className="text-sm font-medium">Avg. Sentiment</CardTitle>
           </CardHeader>
           <CardContent>
-            <div className={`text-2xl font-bold ${
-              bullishness > 0.6 ? "text-green-600" : bullishness < 0.4 ? "text-red-600" : "text-amber-600"
-            }`}>
-              {bullishness > 0.6 ? "Bullish" : bullishness < 0.4 ? "Bearish" : "Neutral"}
+            <div
+              className={`text-2xl font-bold ${
+                sentiment === "bullish"
+                  ? "text-green-600"
+                  : sentiment === "bearish"
+                  ? "text-red-600"
+                  : "text-amber-600"
+              }`}
+            >
+              {sentiment === "bullish" ? "Bullish" : sentiment === "bearish" ? "Bearish" : "Neutral"}
             </div>
           </CardContent>
         </Card>
@@ -166,54 +190,62 @@ export default async function ResearcherPage({ params }: ResearcherPageProps) {
                 {claims.length === 0 ? (
                   <p className="text-sm text-muted-foreground">No claims found for this researcher.</p>
                 ) : (
-                  claims.slice(0, 20).map((claim) => (
-                    <div key={claim.id} className="border-l-2 border-muted pl-3 py-1">
-                      <div className="flex flex-wrap items-center gap-2 mb-1">
-                        <Badge variant="outline" className="capitalize text-xs">
-                          {claim.topic}
-                        </Badge>
-                        <Badge variant="secondary" className="capitalize text-xs">
-                          {claim.claim_type}
-                        </Badge>
-                        {claim.bullishness !== null && (
-                          <Badge
-                            variant={
-                              claim.bullishness > 0.6
-                                ? "success"
-                                : claim.bullishness < 0.4
-                                ? "destructive"
-                                : "secondary"
-                            }
-                            className="text-xs"
-                          >
-                            {claim.bullishness > 0.6 ? "Bullish" : claim.bullishness < 0.4 ? "Bearish" : "Neutral"}
+                  claims.slice(0, 20).map((claim) => {
+                    const claimSentiment =
+                      claim.bullishness !== null ? classifySentiment(claim.bullishness) : null;
+                    return (
+                      <div key={claim.id} className="border-l-2 border-muted pl-3 py-1">
+                        <div className="flex flex-wrap items-center gap-2 mb-1">
+                          <Badge variant="outline" className="capitalize text-xs">
+                            {claim.topic}
                           </Badge>
-                        )}
-                      </div>
-                      <p className="text-sm mb-2">
-                        <Link href={claimDetailHref(claim.id)} className="hover:underline">
-                          {claim.claim_text}
-                        </Link>
-                      </p>
-                      <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
-                        <div className="flex items-center gap-1">
-                          <Calendar className="h-3 w-3" />
-                          {new Date(claim.extracted_at).toLocaleDateString()}
+                          <Badge variant="secondary" className="capitalize text-xs">
+                            {claim.claim_type}
+                          </Badge>
+                          {claimSentiment && (
+                            <Badge
+                              variant={
+                                claimSentiment === "bullish"
+                                  ? "success"
+                                  : claimSentiment === "bearish"
+                                  ? "destructive"
+                                  : "secondary"
+                              }
+                              className="text-xs"
+                            >
+                              {claimSentiment === "bullish"
+                                ? "Bullish"
+                                : claimSentiment === "bearish"
+                                ? "Bearish"
+                                : "Neutral"}
+                            </Badge>
+                          )}
                         </div>
-                        {claim.source_url && (
-                          <a
-                            href={claim.source_url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="flex items-center gap-1 hover:underline"
-                          >
-                            <ExternalLink className="h-3 w-3" />
-                            Source
-                          </a>
-                        )}
+                        <p className="text-sm mb-2">
+                          <Link href={claimDetailHref(claim.id)} className="hover:underline">
+                            {claim.claim_text}
+                          </Link>
+                        </p>
+                        <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
+                          <div className="flex items-center gap-1">
+                            <Calendar className="h-3 w-3" />
+                            {new Date(claim.extracted_at).toLocaleDateString()}
+                          </div>
+                          {claim.source_url && (
+                            <a
+                              href={claim.source_url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="flex items-center gap-1 hover:underline"
+                            >
+                              <ExternalLink className="h-3 w-3" />
+                              Source
+                            </a>
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             </CardContent>
@@ -228,30 +260,36 @@ export default async function ResearcherPage({ params }: ResearcherPageProps) {
               </CardHeader>
               <CardContent>
                 <div className="space-y-4">
-                  {predictions.map((prediction) => (
-                    <div key={prediction.id} className="border-l-2 border-muted pl-3 py-1">
-                      <div className="flex flex-wrap items-center gap-2 mb-1">
-                        <Badge
-                          variant={
-                            prediction.status === "verified"
-                              ? "success"
-                              : prediction.status === "failed"
-                              ? "destructive"
-                              : "secondary"
-                          }
-                          className="capitalize text-xs"
-                        >
-                          {prediction.status || "pending"}
-                        </Badge>
-                        {prediction.timeframe && (
-                          <span className="text-xs text-muted-foreground">
-                            Timeframe: {prediction.timeframe}
-                          </span>
-                        )}
+                  {predictions.map((prediction) => {
+                    const outcome = classifyPredictionOutcome(
+                      prediction.status,
+                      prediction.accuracy_score
+                    );
+                    return (
+                      <div key={prediction.id} className="border-l-2 border-muted pl-3 py-1">
+                        <div className="flex flex-wrap items-center gap-2 mb-1">
+                          <Badge
+                            variant={
+                              outcome === "correct"
+                                ? "success"
+                                : outcome === "incorrect"
+                                ? "destructive"
+                                : "secondary"
+                            }
+                            className="capitalize text-xs"
+                          >
+                            {prediction.status || "pending"}
+                          </Badge>
+                          {prediction.timeframe && (
+                            <span className="text-xs text-muted-foreground">
+                              Timeframe: {prediction.timeframe}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-sm">{prediction.prediction_text}</p>
                       </div>
-                      <p className="text-sm">{prediction.prediction_text}</p>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </CardContent>
             </Card>
@@ -301,7 +339,7 @@ export default async function ResearcherPage({ params }: ResearcherPageProps) {
                 {topTopics.map(([topic, topicClaims]) => (
                   <Link
                     key={topic}
-                    href={`/topics/${topic}`}
+                    href={`/topics/${encodeURIComponent(topic)}`}
                     className="flex items-center justify-between p-2 rounded hover:bg-accent transition-colors"
                   >
                     <Badge variant="outline" className="capitalize">
@@ -316,60 +354,54 @@ export default async function ResearcherPage({ params }: ResearcherPageProps) {
             </CardContent>
           </Card>
 
-          {/* Sentiment Distribution */}
           <Card>
             <CardHeader>
               <CardTitle>Sentiment Distribution</CardTitle>
             </CardHeader>
             <CardContent>
               <div className="space-y-3">
-                {(() => {
-                  const bullish = claims.filter((c) => (c.bullishness ?? 0.5) > 0.6).length;
-                  const bearish = claims.filter((c) => (c.bullishness ?? 0.5) < 0.4).length;
-                  const neutral = claims.length - bullish - bearish;
-                  const total = claims.length || 1;
-
-                  return (
-                    <>
-                      <div className="space-y-1">
-                        <div className="flex justify-between text-sm">
-                          <span className="text-green-600">Bullish</span>
-                          <span>{bullish} ({Math.round(bullish / total * 100)}%)</span>
-                        </div>
-                        <div className="h-2 bg-muted rounded-full overflow-hidden">
-                          <div
-                            className="h-full bg-green-500 rounded-full"
-                            style={{ width: `${(bullish / total) * 100}%` }}
-                          />
-                        </div>
-                      </div>
-                      <div className="space-y-1">
-                        <div className="flex justify-between text-sm">
-                          <span className="text-amber-600">Neutral</span>
-                          <span>{neutral} ({Math.round(neutral / total * 100)}%)</span>
-                        </div>
-                        <div className="h-2 bg-muted rounded-full overflow-hidden">
-                          <div
-                            className="h-full bg-amber-500 rounded-full"
-                            style={{ width: `${(neutral / total) * 100}%` }}
-                          />
-                        </div>
-                      </div>
-                      <div className="space-y-1">
-                        <div className="flex justify-between text-sm">
-                          <span className="text-red-600">Bearish</span>
-                          <span>{bearish} ({Math.round(bearish / total * 100)}%)</span>
-                        </div>
-                        <div className="h-2 bg-muted rounded-full overflow-hidden">
-                          <div
-                            className="h-full bg-red-500 rounded-full"
-                            style={{ width: `${(bearish / total) * 100}%` }}
-                          />
-                        </div>
-                      </div>
-                    </>
-                  );
-                })()}
+                <div className="space-y-1">
+                  <div className="flex justify-between text-sm">
+                    <span className="text-green-600">Bullish</span>
+                    <span>
+                      {bullish} ({Math.round((bullish / totalForPct) * 100)}%)
+                    </span>
+                  </div>
+                  <div className="h-2 bg-muted rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-green-500 rounded-full"
+                      style={{ width: `${(bullish / totalForPct) * 100}%` }}
+                    />
+                  </div>
+                </div>
+                <div className="space-y-1">
+                  <div className="flex justify-between text-sm">
+                    <span className="text-amber-600">Neutral</span>
+                    <span>
+                      {neutral} ({Math.round((neutral / totalForPct) * 100)}%)
+                    </span>
+                  </div>
+                  <div className="h-2 bg-muted rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-amber-500 rounded-full"
+                      style={{ width: `${(neutral / totalForPct) * 100}%` }}
+                    />
+                  </div>
+                </div>
+                <div className="space-y-1">
+                  <div className="flex justify-between text-sm">
+                    <span className="text-red-600">Bearish</span>
+                    <span>
+                      {bearish} ({Math.round((bearish / totalForPct) * 100)}%)
+                    </span>
+                  </div>
+                  <div className="h-2 bg-muted rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-red-500 rounded-full"
+                      style={{ width: `${(bearish / totalForPct) * 100}%` }}
+                    />
+                  </div>
+                </div>
               </div>
             </CardContent>
           </Card>

@@ -3,6 +3,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Badge } from "@/components/ui/badge";
 import { getResearchers, RESEARCHER_PUBLIC_WINDOW_DAYS } from "@/lib/db";
 import { researcherHref } from "@/lib/claim-href";
+import { classifySentiment, safeBullishness } from "@hypedelta/core";
 import { Users, MessageSquare, TrendingUp, Building2 } from "lucide-react";
 
 export const dynamic = "force-dynamic";
@@ -129,7 +130,8 @@ interface ResearcherCardProps {
 }
 
 function ResearcherCard({ researcher }: ResearcherCardProps) {
-  const bullishness = Number(researcher.avg_bullishness) || 0.5;
+  const bullishness = safeBullishness(researcher.avg_bullishness);
+  const sentiment = classifySentiment(bullishness);
   const claimCount = Number(researcher.claim_count);
   const predictionCount = Number(researcher.prediction_count);
   const isLab = researcher.side === "lab";
@@ -167,21 +169,25 @@ function ResearcherCard({ researcher }: ResearcherCardProps) {
             <div className="space-y-1">
               <div className="flex justify-between text-xs text-muted-foreground">
                 <span>Avg. Sentiment</span>
-                <span className={
-                  bullishness > 0.6 ? "text-green-600 dark:text-green-400"
-                  : bullishness < 0.4 ? "text-red-600 dark:text-red-400"
-                  : "text-amber-600 dark:text-amber-400"
-                }>
-                  {bullishness > 0.6 ? "Bullish" : bullishness < 0.4 ? "Bearish" : "Neutral"}
-                  {" "}({Math.round(bullishness * 100)}%)
+                <span
+                  className={
+                    sentiment === "bullish"
+                      ? "text-green-600 dark:text-green-400"
+                      : sentiment === "bearish"
+                      ? "text-red-600 dark:text-red-400"
+                      : "text-amber-600 dark:text-amber-400"
+                  }
+                >
+                  {sentiment === "bullish" ? "Bullish" : sentiment === "bearish" ? "Bearish" : "Neutral"}{" "}
+                  ({Math.round(bullishness * 100)}%)
                 </span>
               </div>
               <div className="h-2 bg-muted rounded-full overflow-hidden">
                 <div
                   className={`h-full rounded-full transition-all ${
-                    bullishness > 0.6
+                    sentiment === "bullish"
                       ? "bg-green-500"
-                      : bullishness < 0.4
+                      : sentiment === "bearish"
                       ? "bg-red-500"
                       : "bg-amber-500"
                   }`}

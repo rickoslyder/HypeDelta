@@ -9,7 +9,7 @@
  * (same policy as new-claim admission). Never fabricates quotes, never creates
  * claims, never overwrites a nonblank original_quote.
  */
-import pg from 'pg';
+import { createDatabasePool, type PoolType } from './db-pool';
 import { STAGE_PROMPT_VERSIONS } from './pipeline-model-agent';
 import type { CompleteRequest, CompleteResult, Stage } from './model-routing';
 
@@ -541,7 +541,7 @@ export function createRouterQuoteRecoverer(router: {
   };
 }
 
-function poolAsDb(pool: InstanceType<typeof pg.Pool>): QuoteBackfillDb {
+function poolAsDb(pool: PoolType): QuoteBackfillDb {
   return {
     query: async (sql: string, params?: unknown[]) => {
       const result = await pool.query(sql, params);
@@ -579,7 +579,7 @@ export async function runQuoteBackfillCommand(args: {
     }
     recoverer = createRouterQuoteRecoverer(args.router);
   }
-  const pool = new pg.Pool({ connectionString: args.connectionString });
+  const pool = createDatabasePool(args.connectionString);
   try {
     return await runQuoteBackfill({
       db: poolAsDb(pool),

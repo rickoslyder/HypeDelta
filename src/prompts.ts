@@ -206,11 +206,18 @@ Return JSON only:
 // SYNTHESIS PROMPTS (Claude Opus 4.5)
 // ============================================================================
 
+export interface PromptClaimInput {
+  author?: string;
+  claimText?: string;
+  claimType?: string;
+  confidence?: number;
+}
+
 export const TOPIC_SYNTHESIS_PROMPT = (
-  topic: string, 
-  labClaims: any[], 
-  criticClaims: any[],
-  independentClaims: any[]
+  topic: string,
+  labClaims: PromptClaimInput[],
+  criticClaims: PromptClaimInput[],
+  independentClaims: PromptClaimInput[]
 ) => `You are synthesizing the current state of discourse on "${topic}" in AI research.
 
 ## Lab Researcher Claims (from people at Anthropic, OpenAI, DeepMind, Meta AI, etc.)
@@ -398,7 +405,16 @@ Guidelines:
 // SPECIALIZED PROMPTS
 // ============================================================================
 
-export const PREDICTION_TRACKING_PROMPT = (predictions: any[]) => `You are tracking AI predictions to assess their accuracy.
+export interface PromptPredictionInput {
+  author?: string;
+  madeAt?: Date | string;
+  text: string;
+  timeframe?: string | null;
+  confidence?: number;
+  topic?: string;
+}
+
+export const PREDICTION_TRACKING_PROMPT = (predictions: PromptPredictionInput[]) => `You are tracking AI predictions to assess their accuracy.
 
 ## Predictions to Evaluate
 
@@ -430,7 +446,14 @@ For each prediction, assess:
 
 Return JSON array of assessments.`;
 
-export const ARGUMENT_MAPPING_PROMPT = (criticContent: any) => `You are mapping the argument structure of an AI critic's position.
+export interface PromptContentInput {
+  author?: string;
+  affiliation?: string;
+  source?: string;
+  content?: string;
+}
+
+export const ARGUMENT_MAPPING_PROMPT = (criticContent: PromptContentInput) => `You are mapping the argument structure of an AI critic's position.
 
 ## Content
 **Author**: ${criticContent.author}
@@ -458,7 +481,7 @@ Extract the logical structure:
 
 Return as structured JSON.`;
 
-export const HINT_DETECTION_PROMPT = (content: any) => `You are detecting hints about unreleased AI research or capabilities.
+export const HINT_DETECTION_PROMPT = (content: PromptContentInput) => `You are detecting hints about unreleased AI research or capabilities.
 
 ## Content
 **Author**: ${content.author} (${content.affiliation})

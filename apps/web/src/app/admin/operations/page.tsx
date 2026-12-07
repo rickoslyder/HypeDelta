@@ -1,7 +1,20 @@
 "use client";
 
-import { useState } from "react";
+import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import Link from "next/link";
+import type { OperationId } from "@hypedelta/core";
+import {
+  createInitialOperationsState,
+  createServerStatusPoller,
+  isAbortError,
+  isOperationDisabledInUI,
+  operationsReducer,
+  safeParseApiResponse,
+  shouldPollServerStatus,
+  SERVER_STATUS_POLL_INTERVAL_MS,
+  type OperationSlotView,
+  type ServerStatusPoller,
+} from "@/lib/ui-reducers";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -14,52 +27,133 @@ import {
   Loader2,
   CheckCircle,
   XCircle,
+  X,
 } from "lucide-react";
 
-interface OperationResult {
-  success: boolean;
-  message?: string;
-  error?: string;
-  details?: Record<string, unknown>;
-}
-
 export default function OperationsPage() {
-  const [loading, setLoading] = useState<string | null>(null);
-  const [results, setResults] = useState<Record<string, OperationResult>>({});
+  const [state, dispatch] = useReducer(operationsReducer, undefined, createInitialOperationsState);
+  const [isRefreshingStatus, setIsRefreshingStatus] = useState(false);
+  const controllersRef = useRef<Map<OperationId, AbortController>>(new Map());
+  const pollerRef = useRef<ServerStatusPoller | null>(null);
+  const mountedRef = useRef(true);
+  const nextRequestIdRef = useRef(1);
 
-  const runOperation = async (operation: string, options: Record<string, unknown> = {}) => {
-    setLoading(operation);
-    setResults((prev) => ({ ...prev, [operation]: undefined as unknown as OperationResult }));
+  const refreshServerStatus = useCallback(async () => {
+    const poller = pollerRef.current;
+    if (!poller) return;
+    setIsRefreshingStatus(true);
+    try {
+      await poller.probe();
+    } finally {
+      if (mountedRef.current) {
+        setIsRefreshingStatus(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const poller = createServerStatusPoller({
+      intervalMs: SERVER_STATUS_POLL_INTERVAL_MS,
+      fetchStatus: (signal) => fetch("/api/admin/pipeline", { signal }),
+      onSync: (activeOperations) => {
+        if (!mountedRef.current) return;
+        dispatch({ type: "SYNC_SERVER_STATUS", activeOperations });
+      },
+    });
+    pollerRef.current = poller;
+    void poller.probe();
+
+    const controllers = controllersRef.current;
+    return () => {
+      mountedRef.current = false;
+      poller.dispose();
+      pollerRef.current = null;
+      for (const controller of controllers.values()) {
+        controller.abort();
+      }
+      controllers.clear();
+    };
+  }, []);
+
+  const hasServerActive = shouldPollServerStatus(state);
+
+  useEffect(() => {
+    pollerRef.current?.setPolling(hasServerActive);
+  }, [hasServerActive]);
+
+  const runOperation = async (operation: OperationId, options: Record<string, unknown> = {}) => {
+    if (isOperationDisabledInUI(state, operation)) return;
+
+    const requestId = nextRequestIdRef.current++;
+    dispatch({ type: "START", operation, requestId });
+
+    const controller = new AbortController();
+    controllersRef.current.set(operation, controller);
 
     try {
       const response = await fetch(`/api/admin/${operation}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(options),
+        signal: controller.signal,
       });
 
-      const data = await response.json();
+      const parsed = await safeParseApiResponse<{ message?: string; error?: string }>(response);
+      if (!mountedRef.current) return;
 
-      if (!response.ok) {
-        setResults((prev) => ({
-          ...prev,
-          [operation]: { success: false, error: data.error || "Operation failed" },
-        }));
+      if (!parsed.ok) {
+        dispatch({
+          type: "FAIL",
+          operation,
+          requestId,
+          error: parsed.error,
+        });
+        // Re-sync server status on HTTP 409 conflict so active operations are tracked and polled
+        if (parsed.status === 409) {
+          void pollerRef.current?.probe();
+        }
       } else {
-        setResults((prev) => ({
-          ...prev,
-          [operation]: { success: true, message: data.message, details: data },
-        }));
+        dispatch({
+          type: "SUCCEED",
+          operation,
+          requestId,
+          message: typeof parsed.data.message === "string" ? parsed.data.message : "Operation completed",
+          details: parsed.data as Record<string, unknown>,
+        });
       }
     } catch (error) {
-      setResults((prev) => ({
-        ...prev,
-        [operation]: { success: false, error: String(error) },
-      }));
+      if (!mountedRef.current) return;
+      if (isAbortError(error)) {
+        dispatch({ type: "ABORT", operation, requestId });
+        // Server job may still be running after client stops waiting; re-sync immediately
+        void pollerRef.current?.probe();
+      } else {
+        dispatch({
+          type: "FAIL",
+          operation,
+          requestId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
     } finally {
-      setLoading(null);
+      if (controllersRef.current.get(operation) === controller) {
+        controllersRef.current.delete(operation);
+      }
     }
   };
+
+  const cancelOperation = (operation: OperationId) => {
+    const controller = controllersRef.current.get(operation);
+    if (controller) {
+      controller.abort();
+    }
+  };
+
+  const fetchDisabled = isOperationDisabledInUI(state, "fetch");
+  const processDisabled = isOperationDisabledInUI(state, "process");
+  const synthesizeDisabled = isOperationDisabledInUI(state, "synthesize");
+  const pipelineDisabled = isOperationDisabledInUI(state, "pipeline");
 
   return (
     <div className="w-full px-4 md:px-8 lg:px-12 py-8">
@@ -72,11 +166,30 @@ export default function OperationsPage() {
         Back to Admin
       </Link>
 
-      <div className="mb-8">
-        <h1 className="text-3xl font-bold mb-2">Operations</h1>
-        <p className="text-muted-foreground">
-          Trigger data pipeline operations manually.
-        </p>
+      <div className="mb-8 flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-3xl font-bold mb-2">Operations</h1>
+          <p className="text-muted-foreground">
+            Trigger data pipeline operations manually.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          {state.serverActive.length > 0 && (
+            <Badge variant="secondary" className="gap-1.5">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              Server running: {state.serverActive.join(", ")}
+            </Badge>
+          )}
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => void refreshServerStatus()}
+            disabled={isRefreshingStatus}
+          >
+            <RefreshCw className={`h-3.5 w-3.5 mr-1.5 ${isRefreshingStatus ? "animate-spin" : ""}`} />
+            Refresh status
+          </Button>
+        </div>
       </div>
 
       <div className="grid gap-6 md:grid-cols-2">
@@ -92,12 +205,12 @@ export default function OperationsPage() {
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
               <Button
                 onClick={() => runOperation("fetch", { days: 1 })}
-                disabled={loading !== null}
+                disabled={fetchDisabled}
               >
-                {loading === "fetch" ? (
+                {state.slots.fetch.status === "running" ? (
                   <Loader2 className="h-4 w-4 mr-2 animate-spin" />
                 ) : (
                   <Play className="h-4 w-4 mr-2" />
@@ -107,12 +220,20 @@ export default function OperationsPage() {
               <Button
                 variant="outline"
                 onClick={() => runOperation("fetch", { days: 7 })}
-                disabled={loading !== null}
+                disabled={fetchDisabled}
               >
                 Fetch (7 days)
               </Button>
+              {state.slots.fetch.status === "running" && (
+                <Button variant="ghost" size="sm" onClick={() => cancelOperation("fetch")}>
+                  Cancel wait
+                </Button>
+              )}
             </div>
-            {results.fetch && <OperationResultDisplay result={results.fetch} />}
+            <OperationSlotDisplay
+              slot={state.slots.fetch}
+              onDismiss={() => dispatch({ type: "DISMISS", operation: "fetch" })}
+            />
           </CardContent>
         </Card>
 
@@ -128,12 +249,12 @@ export default function OperationsPage() {
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
               <Button
                 onClick={() => runOperation("process", { limit: 50 })}
-                disabled={loading !== null}
+                disabled={processDisabled}
               >
-                {loading === "process" ? (
+                {state.slots.process.status === "running" ? (
                   <Loader2 className="h-4 w-4 mr-2 animate-spin" />
                 ) : (
                   <Play className="h-4 w-4 mr-2" />
@@ -143,12 +264,20 @@ export default function OperationsPage() {
               <Button
                 variant="outline"
                 onClick={() => runOperation("process", { limit: 200 })}
-                disabled={loading !== null}
+                disabled={processDisabled}
               >
                 Process (200 items)
               </Button>
+              {state.slots.process.status === "running" && (
+                <Button variant="ghost" size="sm" onClick={() => cancelOperation("process")}>
+                  Cancel wait
+                </Button>
+              )}
             </div>
-            {results.process && <OperationResultDisplay result={results.process} />}
+            <OperationSlotDisplay
+              slot={state.slots.process}
+              onDismiss={() => dispatch({ type: "DISMISS", operation: "process" })}
+            />
           </CardContent>
         </Card>
 
@@ -164,12 +293,12 @@ export default function OperationsPage() {
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
               <Button
                 onClick={() => runOperation("synthesize", { days: 7 })}
-                disabled={loading !== null}
+                disabled={synthesizeDisabled}
               >
-                {loading === "synthesize" ? (
+                {state.slots.synthesize.status === "running" ? (
                   <Loader2 className="h-4 w-4 mr-2 animate-spin" />
                 ) : (
                   <Play className="h-4 w-4 mr-2" />
@@ -179,12 +308,20 @@ export default function OperationsPage() {
               <Button
                 variant="outline"
                 onClick={() => runOperation("synthesize", { days: 14 })}
-                disabled={loading !== null}
+                disabled={synthesizeDisabled}
               >
                 Synthesize (14 days)
               </Button>
+              {state.slots.synthesize.status === "running" && (
+                <Button variant="ghost" size="sm" onClick={() => cancelOperation("synthesize")}>
+                  Cancel wait
+                </Button>
+              )}
             </div>
-            {results.synthesize && <OperationResultDisplay result={results.synthesize} />}
+            <OperationSlotDisplay
+              slot={state.slots.synthesize}
+              onDismiss={() => dispatch({ type: "DISMISS", operation: "synthesize" })}
+            />
           </CardContent>
         </Card>
 
@@ -200,19 +337,29 @@ export default function OperationsPage() {
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
-            <Button
-              onClick={() => runOperation("pipeline", { days: 7, limit: 100 })}
-              disabled={loading !== null}
-              className="w-full"
-            >
-              {loading === "pipeline" ? (
-                <Loader2 className="h-4 w-4 mr-2 animate-spin" />
-              ) : (
-                <Play className="h-4 w-4 mr-2" />
+            <div className="flex gap-2">
+              <Button
+                onClick={() => runOperation("pipeline", { days: 7, limit: 100 })}
+                disabled={pipelineDisabled}
+                className="flex-1"
+              >
+                {state.slots.pipeline.status === "running" ? (
+                  <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                ) : (
+                  <Play className="h-4 w-4 mr-2" />
+                )}
+                Run Full Pipeline
+              </Button>
+              {state.slots.pipeline.status === "running" && (
+                <Button variant="ghost" size="sm" onClick={() => cancelOperation("pipeline")}>
+                  Cancel wait
+                </Button>
               )}
-              Run Full Pipeline
-            </Button>
-            {results.pipeline && <OperationResultDisplay result={results.pipeline} />}
+            </div>
+            <OperationSlotDisplay
+              slot={state.slots.pipeline}
+              onDismiss={() => dispatch({ type: "DISMISS", operation: "pipeline" })}
+            />
           </CardContent>
         </Card>
       </div>
@@ -233,31 +380,59 @@ export default function OperationsPage() {
   );
 }
 
-function OperationResultDisplay({ result }: { result: OperationResult }) {
+function OperationSlotDisplay({
+  slot,
+  onDismiss,
+}: {
+  slot: OperationSlotView;
+  onDismiss: () => void;
+}) {
+  if (slot.status === "idle" || slot.status === "running") {
+    return null;
+  }
+
+  const isSuccess = slot.status === "succeeded";
+
   return (
     <div
       className={`p-3 rounded-md ${
-        result.success ? "bg-green-50 dark:bg-green-950/30" : "bg-red-50 dark:bg-red-950/30"
+        isSuccess ? "bg-green-50 dark:bg-green-950/30" : "bg-red-50 dark:bg-red-950/30"
       }`}
     >
-      <div className="flex items-center gap-2 mb-1">
-        {result.success ? (
-          <CheckCircle className="h-4 w-4 text-green-600" />
-        ) : (
-          <XCircle className="h-4 w-4 text-red-600" />
-        )}
-        <span className={`text-sm font-medium ${result.success ? "text-green-600" : "text-red-600"}`}>
-          {result.success ? "Success" : "Failed"}
-        </span>
-      </div>
-      {result.message && <p className="text-sm text-muted-foreground">{result.message}</p>}
-      {result.error && <p className="text-sm text-red-600">{result.error}</p>}
-      {result.details && result.success && (
-        <div className="mt-2 text-xs text-muted-foreground">
-          <pre className="whitespace-pre-wrap">
-            {JSON.stringify(result.details, null, 2)}
-          </pre>
+      <div className="flex items-center justify-between gap-2 mb-1">
+        <div className="flex items-center gap-2">
+          {isSuccess ? (
+            <CheckCircle className="h-4 w-4 text-green-600" />
+          ) : (
+            <XCircle className="h-4 w-4 text-red-600" />
+          )}
+          <span className={`text-sm font-medium ${isSuccess ? "text-green-600" : "text-red-600"}`}>
+            {isSuccess ? "Success" : "Failed"}
+          </span>
         </div>
+        <button
+          type="button"
+          onClick={onDismiss}
+          aria-label="Dismiss result"
+          className="text-muted-foreground hover:text-foreground"
+        >
+          <X className="h-3.5 w-3.5" />
+        </button>
+      </div>
+      {slot.status === "succeeded" && (
+        <>
+          <p className="text-sm text-muted-foreground">{slot.message}</p>
+          {slot.details && (
+            <div className="mt-2 text-xs text-muted-foreground">
+              <pre className="whitespace-pre-wrap">
+                {JSON.stringify(slot.details, null, 2)}
+              </pre>
+            </div>
+          )}
+        </>
+      )}
+      {slot.status === "failed" && (
+        <p className="text-sm text-red-600">{slot.error}</p>
       )}
     </div>
   );

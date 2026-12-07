@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
-import { getSystemStatus } from "@/lib/db";
+import { getSystemStatus, getDatabaseInfo } from "@/lib/db";
 import {
   ArrowLeft,
   Database,
@@ -20,31 +20,6 @@ interface ConfigItem {
   value: string | number | boolean;
   description?: string;
   status?: "ok" | "warning" | "error";
-}
-
-async function getDatabaseInfo() {
-  // Get database version and connection info
-  const { Pool } = await import("pg");
-  const pool = new Pool({
-    connectionString: process.env.DATABASE_URL,
-    max: 1,
-    connectionTimeoutMillis: 5000,
-  });
-
-  try {
-    const result = await pool.query(`
-      SELECT
-        version() as pg_version,
-        current_database() as db_name,
-        pg_size_pretty(pg_database_size(current_database())) as db_size,
-        (SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()) as connections
-    `);
-    await pool.end();
-    return result.rows[0];
-  } catch (error) {
-    await pool.end();
-    return null;
-  }
 }
 
 export default async function SettingsPage() {

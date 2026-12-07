@@ -10,12 +10,9 @@
  * Concurrent startups serialize on a PostgreSQL session advisory lock.
  */
 import { createHash } from 'node:crypto';
-import pg from 'pg';
+import { createDatabasePool, type PoolType } from '../db-pool';
 import { MIGRATIONS } from './files';
 import type { Migration } from './files';
-
-const { Pool } = pg;
-type PoolType = InstanceType<typeof Pool>;
 
 export { MIGRATIONS };
 export type { Migration } from './files';
@@ -52,7 +49,7 @@ export function validateMigrationManifest(migrations: readonly Migration[]): voi
 }
 
 export async function runMigrations(connectionString: string): Promise<void> {
-  const pool = new Pool({ connectionString });
+  const pool = createDatabasePool(connectionString);
   try {
     await applyMigrations(pool);
   } finally {

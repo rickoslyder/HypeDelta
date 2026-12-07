@@ -3,6 +3,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Badge } from "@/components/ui/badge";
 import { ExpandableText } from "@/components/expandable-text";
 import { getSystemStatus, getTopicStats, getLatestSynthesis } from "@/lib/db";
+import { safeBullishness } from "@hypedelta/core";
 import { FreshnessBanner } from "@/components/freshness-banner";
 import { claimsTopicHref } from "@/lib/claim-href";
 import { ArrowRight, TrendingUp, TrendingDown, Activity, FileText, Users, Database } from "lucide-react";
@@ -119,7 +120,7 @@ export default async function HomePage() {
             <div className="space-y-4">
               {topics.slice(0, 8).map((topic) => {
                 const totalClaims = Number(topic.claim_count);
-                const bullishness = Number(topic.avg_bullishness) || 0.5;
+                const bullishness = safeBullishness(topic.avg_bullishness);
                 const labCount = Number(topic.lab_count);
                 const criticCount = Number(topic.critic_count);
 

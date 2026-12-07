@@ -1,55 +1,63 @@
 /**
  * Type Definitions for AI Intelligence Extraction System
+ *
+ * Canonical enum unions are defined once in `./core/enums` (and `./topic-taxonomy`
+ * for `CanonicalTopic`) and re-exported here.
+ * Allowed author roles (`AuthorCategory`):
+ *   lab-researcher | critic | academic | independent | journalist | unknown
  */
 
-// ============================================================================
-// SOURCE TYPES
-// ============================================================================
+import type {
+  SourceType,
+  AuthorCategory,
+  ContentCategory,
+  ContentType,
+  ClaimType,
+  Stance,
+  Timeframe,
+  EvidenceQuality,
+  PredictionStatus as CorePredictionStatus,
+} from './core/enums';
+import type { CanonicalTopic } from './topic-taxonomy';
+import type { TopicSynthesis } from './topic-synthesis';
 
-export type SourceType = 
-  | 'twitter'
-  | 'substack'
-  | 'youtube'
-  | 'blog'
-  | 'podcast'
-  | 'lesswrong'
-  | 'arxiv'
-  | 'bluesky';
+export type Topic = CanonicalTopic;
 
-export type AuthorCategory = 
-  | 'lab-researcher'
-  | 'critic'
-  | 'academic'
-  | 'independent'
-  | 'journalist'
-  | 'unknown';
+export type {
+  SourceType,
+  AuthorCategory,
+  ContentCategory,
+  ContentType,
+  ClaimType,
+  Stance,
+  Timeframe,
+  EvidenceQuality,
+  TopicSynthesis,
+};
 
-export type ContentCategory =
-  | 'anthropic'
-  | 'openai'
-  | 'deepmind'
-  | 'google'
-  | 'meta'
-  | 'xai'
-  | 'mistral'
-  | 'cohere'
-  | 'huggingface'
-  | 'ai2'
-  | 'nvidia'
-  | 'stability'
-  | 'together'
-  | 'reka'
-  | 'critics'
-  | 'safety'
-  | 'academic'
-  | 'independent';
+export type PredictionStatus = CorePredictionStatus | 'pending';
+
+export {
+  SOURCE_TYPES,
+  AUTHOR_CATEGORIES,
+  CONTENT_CATEGORIES,
+  TOPICS,
+  CONTENT_TYPES,
+  CLAIM_TYPES,
+  STANCES,
+  TIMEFRAMES,
+  EVIDENCE_QUALITIES,
+  PREDICTION_STATUSES,
+  LAB_CATEGORIES,
+  CRITIC_CATEGORIES,
+} from './core/enums';
 
 // ============================================================================
 // CONTENT TYPES
 // ============================================================================
 
 export interface RawContent {
-  id?: string;
+  id?: string | number;
   sourceId?: number;  // Database source ID (from sources table)
   source: string;
   sourceType: SourceType;
@@ -58,7 +66,7 @@ export interface RawContent {
   title?: string;
   url?: string;
   publishedAt: Date;
-  metadata?: Record<string, any>;
+  metadata?: Record<string, unknown>;
 }
 
 export interface FilteredContent extends RawContent {
@@ -71,47 +79,8 @@ export interface FilteredContent extends RawContent {
 }
 
 // ============================================================================
-// TOPIC & CONTENT TYPE
-// ============================================================================
-
-import type { CanonicalTopic } from './topic-taxonomy';
-export type Topic = CanonicalTopic;
-
-export type ContentType =
-  | 'prediction'
-  | 'research-hint'
-  | 'opinion'
-  | 'factual'
-  | 'critique'
-  | 'meta'
-  | 'noise';
-
-// ============================================================================
 // CLAIM TYPES
 // ============================================================================
-
-export type ClaimType = 
-  | 'fact'
-  | 'prediction'
-  | 'hint'
-  | 'opinion'
-  | 'critique'
-  | 'question';
-
-export type Stance = 'bullish' | 'bearish' | 'neutral';
-
-export type Timeframe = 
-  | 'near-term'      // < 1 year
-  | 'medium-term'    // 1-3 years
-  | 'long-term'      // 3-10 years
-  | 'unspecified'
-  | null;
-
-export type EvidenceQuality = 
-  | 'strong'
-  | 'moderate'
-  | 'weak'
-  | 'appeal-to-authority';
 
 export interface ExtractedClaim {
   id?: string;
@@ -152,6 +121,7 @@ export interface HypeDelta {
   confidence: number;         // based on sample size
   labSampleSize?: number;
   criticSampleSize?: number;
+  interpretation?: string;
 }
 
 export interface Disagreement {
@@ -159,9 +129,6 @@ export interface Disagreement {
   labPosition: string;
   criticPosition: string;
 }
-
-import type { TopicSynthesis } from './topic-synthesis';
-export type { TopicSynthesis };
 
 export interface TopicHypeScore {
   topic: Topic;
@@ -188,15 +155,6 @@ export interface TopicConsensus {
 // ============================================================================
 // PREDICTION TYPES
 // ============================================================================
-
-export type PredictionStatus = 
-  | 'pending'
-  | 'verified'
-  | 'falsified'
-  | 'partially-verified'
-  | 'too-early'
-  | 'unfalsifiable'
-  | 'ambiguous';
 
 export interface Prediction {
   id?: string;
@@ -278,7 +236,7 @@ export interface ProcessingResult {
 
 export interface BatchResult<T> {
   successful: T[];
-  failed: { item: any; error: string }[];
+  failed: { item: unknown; error: string }[];
 }
 
 // ============================================================================

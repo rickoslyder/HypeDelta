@@ -36,7 +36,7 @@ export default function TopicError({
         </CardHeader>
         <CardContent className="space-y-4">
           <p className="text-sm text-muted-foreground">
-            There was an error loading this topic's data. This could be due to a
+            There was an error loading this topic&apos;s data. This could be due to a
             database connection issue or the topic not being found.
           </p>
           {error.digest && (

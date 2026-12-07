@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getClaims } from "@/lib/db";
+import { clampInt } from "@hypedelta/core";
 
 export async function GET(request: NextRequest) {
   try {
@@ -7,11 +8,13 @@ export async function GET(request: NextRequest) {
 
     const options = {
       topic: searchParams.get("topic") || undefined,
+      author: searchParams.get("author") || undefined,
       authorCategory: searchParams.get("authorCategory") || undefined,
       claimType: searchParams.get("claimType") || undefined,
-      days: parseInt(searchParams.get("days") || "30"),
-      limit: parseInt(searchParams.get("limit") || "50"),
-      offset: parseInt(searchParams.get("offset") || "0"),
+      search: searchParams.get("q") || searchParams.get("search") || undefined,
+      days: clampInt(searchParams.get("days"), 30, 1, 365),
+      limit: clampInt(searchParams.get("limit"), 50, 1, 500),
+      offset: clampInt(searchParams.get("offset"), 0, 0, 1_000_000),
     };
 
     const result = await getClaims(options);

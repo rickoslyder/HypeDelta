@@ -1,8 +1,8 @@
 /**
  * Claude Agent SDK Wrapper for AI Intelligence Extraction
- * 
+ *
  * Uses the actual @anthropic-ai/claude-agent-sdk package.
- * 
+ *
  * Key concepts:
  * - query(): Main function, returns async generator of SDKMessage
  * - Skills: Loaded from .claude/skills/ via settingSources: ['project']
@@ -10,16 +10,21 @@
  * - Tools: Built-in (Read, Write, Bash, Skill, Task, etc.)
  */
 
-import { 
-  query, 
-  tool, 
+import {
+  query,
+  tool,
   createSdkMcpServer,
   type AgentDefinition,
   type SDKMessage,
   type SDKResultMessage,
   type SDKAssistantMessage
 } from '@anthropic-ai/claude-agent-sdk';
-import { z } from 'zod';
+import {
+  computeClaimDistribution,
+  computeHypeDelta,
+} from './core/enums';
+import { extractContentText, parseJsonFromLlmOutput } from './core/pipeline-core';
+import type { HypeDelta } from './types';
 import { groupByAuthorSide } from './author-side';
 import {
   emptyUnsupportedTopicSynthesis,
@@ -55,7 +60,7 @@ export {
 };
 
 // ============================================================================
-// CONFIGURATION
+// CONFIGURATION & SHAPES
 // ============================================================================
 
 export interface AIIntelAgentConfig {
@@ -65,6 +70,46 @@ export interface AIIntelAgentConfig {
   maxBudgetUsd?: number;
 }
 
+export interface AgentContentInput {
+  id?: string | number;
+  author?: string;
+  content?: string;
+  content_text?: string;
+  url?: string;
+  topic?: string;
+  authorCategory?: string;
+}
+
+export interface AgentClaimInput {
+  claimText?: string;
+  claim_text?: string;
+  author?: string;
+  authorCategory?: string;
+  author_category?: string;
+  stance?: string;
+  bullishness?: number;
+  confidence?: number;
+  claimType?: string;
+  claim_type?: string;
+}
+
+export interface AgentTopicSynthesisOutput {
+  labConsensus?: string;
+  criticConsensus?: string;
+  agreements?: string[];
+  disagreements?: Array<{ point: string; labPosition: string; criticPosition: string }>;
+  emergingNarratives?: string[];
+  predictions?: Array<{ text: string; author: string; confidence: number; timeframe: string }>;
+  evidenceQuality?: number;
+  hypeDelta?: HypeDelta;
+  synthesisNarrative?: string;
+}
+
+export interface DigestSynthesisInput {
+  topic: string;
+  claimCount?: number;
+  claims?: unknown[];
+}
 
 // ============================================================================
 // SUBAGENT DEFINITIONS
@@ -78,9 +123,6 @@ export interface AIIntelAgentConfig {
  * - claim-extractor-agent → .claude/agents/claim-extractor-agent.md
  * - synthesis-agent       → .claude/agents/synthesis-agent.md
  * - digest-writer-agent   → .claude/agents/digest-writer-agent.md
- *
- * The programmatic definitions here are used when spawning agents via the SDK.
- * The filesystem .md files are for Claude Code auto-discovery.
  */
 const SUBAGENTS: Record<string, AgentDefinition> = {
   'content-filter-agent': {
@@ -182,11 +224,11 @@ No hedging or excessive caveats.`,
 
 export class AIIntelAgent {
   private config: AIIntelAgentConfig;
-  
+
   constructor(config: AIIntelAgentConfig) {
     this.config = config;
   }
-  
+
   /**
    * Run a query using the Agent SDK
    */
@@ -197,104 +239,109 @@ export class AIIntelAgent {
   } = {}): Promise<QueryResult> {
     const messages: SDKMessage[] = [];
     let result: SDKResultMessage | null = null;
-    
+
     const queryOptions = {
       cwd: this.config.projectDir,
       model: this.config.model,
       maxTurns: options.maxTurns || this.config.maxTurns || 10,
       maxBudgetUsd: this.config.maxBudgetUsd,
-      
+
       // Load skills from .claude/skills/ directory
       settingSources: options.useSkills !== false ? ['project' as const] : [],
-      
+
       // Enable relevant tools
       allowedTools: options.allowedTools || [
         'Read', 'Grep', 'Glob', 'Bash',
         'Skill',  // Enables skills
         'Task'    // Enables subagents
       ],
-      
+
       // Register our programmatic subagents
       agents: SUBAGENTS
     };
-    
+
     for await (const message of query({ prompt, options: queryOptions })) {
       messages.push(message);
-      
+
       if (message.type === 'result') {
         result = message;
       }
     }
-    
+
+    const errorsField =
+      result && result.subtype !== 'success' && 'errors' in result && Array.isArray(result.errors)
+        ? result.errors.join('\n')
+        : null;
+
     return {
       messages,
       result,
       success: result?.subtype === 'success',
       output: result?.subtype === 'success' ? result.result : null,
-      error: result?.subtype !== 'success' ? (result as any)?.errors?.join('\n') : null
+      error: errorsField
     };
   }
-  
+
   /**
    * Use a specific skill by name
    * Skills are auto-discovered from .claude/skills/
    */
-  async useSkill(skillName: string, input: any): Promise<any> {
+  async useSkill(skillName: string, input: unknown): Promise<unknown> {
     const prompt = `Use the ${skillName} skill to process this input:
 
 ${JSON.stringify(input, null, 2)}
 
 Return the result as JSON.`;
-    
+
     const result = await this.runQuery(prompt, {
       allowedTools: ['Skill', 'Read'],
       useSkills: true,
       maxTurns: 5
     });
-    
+
     if (!result.success || !result.output) {
       throw new Error(`Skill ${skillName} failed: ${result.error}`);
     }
-    
+
     return this.parseJsonFromOutput(result.output);
   }
-  
+
   /**
    * Spawn a subagent for a specific task
    * Uses the Task tool to delegate to subagents
    */
-  async spawnSubagent(agentName: string, task: string): Promise<any> {
+  async spawnSubagent(agentName: string, task: string): Promise<unknown> {
     const prompt = `Use the ${agentName} agent to: ${task}
 
 Return the result as JSON.`;
-    
+
     const result = await this.runQuery(prompt, {
       allowedTools: ['Task', 'Read', 'Grep', 'Glob'],
       useSkills: false,
       maxTurns: 15
     });
-    
+
     if (!result.success || !result.output) {
       throw new Error(`Subagent ${agentName} failed: ${result.error}`);
     }
-    
+
     return this.parseJsonFromOutput(result.output);
   }
-  
+
   // ============================================================================
   // CONVENIENCE METHODS FOR AI INTEL PIPELINE
   // ============================================================================
-  
+
   /**
    * Filter content for relevance (uses haiku/GLM via subagent)
    */
-  async filterContent(content: any[]): Promise<any> {
+  async filterContent(content: AgentContentInput[]): Promise<unknown> {
     // Prepare content with IDs for tracking
     const contentWithIds = content.slice(0, 20).map((item, idx) => ({
       idx,
-      id: (item as any).id,
+      id: item.id,
       author: item.author,
-      content: item.content?.slice(0, 500) || item.content_text?.slice(0, 500) || '',
+      content: extractContentText(item).slice(0, 500),
       url: item.url
     }));
 
@@ -325,13 +372,13 @@ IMPORTANT: Return ONLY valid JSON, no markdown, no explanation. Format:
 
     return this.parseJsonFromOutput(result.output || '{}');
   }
-  
+
   /**
    * Extract claims from filtered content.
    * Chunks long bodies with overlap; parses model output through LiveExtractedClaimSchema.
    * Never logs source bodies.
    */
-  async extractClaims(content: any[]): Promise<{
+  async extractClaims(content: AgentContentInput[]): Promise<{
     claims: LiveExtractedClaim[];
     agentOutputs: number;
     rejectedClaims: number;
@@ -339,7 +386,7 @@ IMPORTANT: Return ONLY valid JSON, no markdown, no explanation. Format:
     const selected = content.slice(0, 10);
     const allowedContentIds = new Set<number>();
     for (const item of selected) {
-      const id = (item as any).id;
+      const id = item.id;
       if (typeof id === 'number' && Number.isInteger(id) && id > 0) {
         allowedContentIds.add(id);
       }
@@ -354,9 +401,9 @@ IMPORTANT: Return ONLY valid JSON, no markdown, no explanation. Format:
     };
     const jobs: ChunkJob[] = [];
     for (const item of selected) {
-      const id = (item as any).id;
+      const id = item.id;
       if (typeof id !== 'number' || !allowedContentIds.has(id)) continue;
-      const text = String(item.content ?? (item as any).content_text ?? '');
+      const text = extractContentText(item);
       const chunks = chunkExtractionContent(text);
       for (const chunk of chunks) {
         if (jobs.length >= EXTRACTION_MAX_PROVIDER_CALLS) break;
@@ -402,28 +449,24 @@ IMPORTANT: Return ONLY valid JSON, no markdown, no explanation. Format:
     rejectedClaims += admitted.length - claims.length;
     return { claims, agentOutputs, rejectedClaims };
   }
-  
+
   /**
    * Synthesize claims into topic-level insights
    */
-  async synthesize(claims: any[], topic: string): Promise<TopicSynthesis> {
+  async synthesize(claims: AgentClaimInput[], topic: string): Promise<TopicSynthesis> {
     const grouped = groupByAuthorSide(claims, (c) => c.authorCategory ?? c.author_category);
     const labClaims = grouped.lab;
     const criticClaims = grouped.critic;
     const independentClaims = grouped.other;
 
-    // Calculate sentiment from claims
-    const avgBullishness = (arr: any[]) => {
-      if (arr.length === 0) return 0.5;
-      const sum = arr.reduce((s, c) => s + (c.bullishness ?? 0.5), 0);
-      return sum / arr.length;
-    };
-
-    const labSentiment = avgBullishness(labClaims);
-    const criticSentiment = avgBullishness(criticClaims);
+    const calculatedDelta = computeHypeDelta(
+      labClaims.map((c) => c.bullishness),
+      criticClaims.map((c) => c.bullishness)
+    );
+    const { labSentiment, criticSentiment, delta } = calculatedDelta;
 
     // Format claims for synthesis (limit each category to 30 for token limits)
-    const formatClaims = (arr: any[], limit = 30) => arr.slice(0, limit).map(c => ({
+    const formatClaims = (arr: AgentClaimInput[], limit = 30) => arr.slice(0, limit).map(c => ({
       text: c.claimText || c.claim_text,
       author: c.author,
       stance: c.stance,
@@ -451,7 +494,7 @@ ${JSON.stringify(formatClaims(independentClaims), null, 2)}
 ## Pre-calculated Sentiment
 - Lab average bullishness: ${labSentiment.toFixed(2)}
 - Critic average bullishness: ${criticSentiment.toFixed(2)}
-- Hype delta: ${(labSentiment - criticSentiment).toFixed(2)}
+- Hype delta: ${delta.toFixed(2)}
 
 IMPORTANT: Analyze the actual claim content to identify:
 1. What labs are saying (labConsensus) - 2-3 sentences from the lab claims
@@ -474,10 +517,11 @@ Return ONLY valid JSON matching the topic-synthesis skill output format.`;
       return emptyUnsupportedTopicSynthesis();
     }
 
-    const parsed = this.parseJsonFromOutput(result.output || '{}');
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || 'raw' in parsed) {
+    const rawParsed = this.parseJsonFromOutput(result.output || '{}');
+    if (!rawParsed || typeof rawParsed !== 'object' || Array.isArray(rawParsed) || 'raw' in rawParsed) {
       return emptyUnsupportedTopicSynthesis();
     }
+    const parsed = rawParsed as AgentTopicSynthesisOutput;
 
     if (!parsed.hypeDelta || typeof parsed.hypeDelta.delta !== 'number') {
       parsed.hypeDelta = {
@@ -490,22 +534,18 @@ Return ONLY valid JSON matching the topic-synthesis skill output format.`;
 
     return toCanonicalTopicSynthesis(parsed, { topic, claimCount: claims.length });
   }
-  
+
   /**
    * Generate weekly digest
    */
-  async generateDigest(syntheses: any[], hypeAssessment: any): Promise<string> {
-    // Calculate claim distribution for balanced coverage
-    const claimCounts = syntheses.map(s => ({
-      topic: s.topic,
-      claimCount: s.claimCount || s.claims?.length || 0
-    })).sort((a, b) => b.claimCount - a.claimCount);
-
-    const totalClaims = claimCounts.reduce((sum, t) => sum + t.claimCount, 0);
-    const distribution = claimCounts.map(t => ({
-      ...t,
-      percentage: Math.round(100 * t.claimCount / totalClaims)
-    }));
+  async generateDigest(syntheses: DigestSynthesisInput[], hypeAssessment: unknown): Promise<string> {
+    // Calculate claim distribution safely (guards against totalClaims === 0 -> NaN%)
+    const distribution = computeClaimDistribution(
+      syntheses.map((s) => ({
+        topic: s.topic,
+        claimCount: s.claimCount || s.claims?.length || 0,
+      }))
+    );
 
     const prompt = `Generate a weekly AI research digest.
 
@@ -538,11 +578,11 @@ Return the digest as markdown.`;
 
     return result.output || '';
   }
-  
+
   // ============================================================================
   // UTILITY METHODS
   // ============================================================================
-  
+
   /**
    * List available skills from .claude/skills/
    */
@@ -551,55 +591,27 @@ Return the digest as markdown.`;
       'List all available Skills. Return just the skill names as a JSON array.',
       { allowedTools: ['Skill'], useSkills: true, maxTurns: 3 }
     );
-    
+
     try {
-      return JSON.parse(result.output || '[]');
+      const parsed: unknown = JSON.parse(result.output || '[]');
+      return Array.isArray(parsed) ? parsed.filter((s): s is string => typeof s === 'string') : [];
     } catch {
       return [];
     }
   }
-  
+
   /**
    * List available agents
    */
   async listAgents(): Promise<string[]> {
     return Object.keys(SUBAGENTS);
   }
-  
+
   /**
    * Parse JSON from model output, handling markdown code blocks
    */
-  private parseJsonFromOutput(output: string): any {
-    // Try direct parse
-    try {
-      return JSON.parse(output);
-    } catch {}
-    
-    // Try extracting from markdown code block
-    const jsonMatch = output.match(/```(?:json)?\s*([\s\S]*?)```/);
-    if (jsonMatch) {
-      try {
-        return JSON.parse(jsonMatch[1].trim());
-      } catch {}
-    }
-    
-    // Try finding JSON object/array in output
-    const objectMatch = output.match(/\{[\s\S]*\}/);
-    if (objectMatch) {
-      try {
-        return JSON.parse(objectMatch[0]);
-      } catch {}
-    }
-    
-    const arrayMatch = output.match(/\[[\s\S]*\]/);
-    if (arrayMatch) {
-      try {
-        return JSON.parse(arrayMatch[0]);
-      } catch {}
-    }
-    
-    // Return raw output wrapped
-    return { raw: output };
+  private parseJsonFromOutput(output: string): unknown {
+    return parseJsonFromLlmOutput(output);
   }
 }
 
@@ -619,6 +631,8 @@ export interface QueryResult {
 // GLM CLIENT (Direct Z.ai access for fallback)
 // ============================================================================
 
+const FETCH_TIMEOUT_MS = 30_000;
+
 export const ZAI_CONFIG = {
   // Support both GLM_* (docker-compose) and ZAI_* (legacy) naming conventions.
   // Falls back to ANTHROPIC_API_KEY because Z.ai exposes an Anthropic-compatible
@@ -630,12 +644,12 @@ export const ZAI_CONFIG = {
 export class GLMClient {
   private baseUrl: string;
   private apiKey: string;
-  
+
   constructor(config?: { baseUrl?: string; apiKey?: string }) {
     this.baseUrl = config?.baseUrl || ZAI_CONFIG.baseUrl;
     this.apiKey = config?.apiKey || ZAI_CONFIG.apiKey;
   }
-  
+
   async complete(options: {
     messages: Array<{ role: string; content: string }>;
     model?: string;
@@ -655,88 +669,21 @@ export class GLMClient {
         temperature: options.temperature ?? 0.7,
         max_tokens: options.maxTokens ?? 4096,
         response_format: options.responseFormat
-      })
+      }),
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
-    
+
     if (!response.ok) {
       throw new Error(`GLM API error: ${response.status} ${response.statusText}`);
     }
-    
-    const data = await response.json();
+
+    const data = (await response.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
     return {
       content: data.choices?.[0]?.message?.content || ''
     };
   }
-}
-
-// ============================================================================
-// CUSTOM MCP TOOLS (Example)
-// ============================================================================
-
-/**
- * Example: Create custom MCP tools for AI Intel specific operations
- */
-export function createAIIntelMcpServer() {
-  const claimValidator = tool(
-    'validate-claim',
-    'Validate a claim against known facts and previous claims',
-    {
-      claimText: z.string().describe('The claim to validate'),
-      topic: z.string().describe('Topic area of the claim')
-    },
-    async ({ claimText, topic }) => {
-      // Implementation would check against database
-      return {
-        content: [{
-          type: 'text' as const,
-          text: JSON.stringify({
-            isValid: true,
-            confidence: 0.8,
-            relatedClaims: []
-          })
-        }]
-      };
-    }
-  );
-  
-  const hypeCalculator = tool(
-    'calculate-hype-delta',
-    'Calculate hype delta between lab and critic sentiment',
-    {
-      labClaims: z.array(z.object({
-        bullishness: z.number()
-      })).describe('Claims from lab researchers'),
-      criticClaims: z.array(z.object({
-        bullishness: z.number()
-      })).describe('Claims from critics')
-    },
-    async ({ labClaims, criticClaims }) => {
-      const labAvg = labClaims.length > 0 
-        ? labClaims.reduce((sum, c) => sum + c.bullishness, 0) / labClaims.length 
-        : 0.5;
-      const criticAvg = criticClaims.length > 0
-        ? criticClaims.reduce((sum, c) => sum + c.bullishness, 0) / criticClaims.length
-        : 0.5;
-      
-      return {
-        content: [{
-          type: 'text' as const,
-          text: JSON.stringify({
-            delta: labAvg - criticAvg,
-            labSentiment: labAvg,
-            criticSentiment: criticAvg,
-            sampleSize: { lab: labClaims.length, critic: criticClaims.length }
-          })
-        }]
-      };
-    }
-  );
-  
-  return createSdkMcpServer({
-    name: 'ai-intel-tools',
-    version: '1.0.0',
-    tools: [claimValidator, hypeCalculator]
-  });
 }
 
 // ============================================================================

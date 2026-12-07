@@ -11,7 +11,6 @@ import {
   Play,
   RefreshCw,
   CheckCircle,
-  AlertCircle,
   Clock,
   Target,
 } from "lucide-react";

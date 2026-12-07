@@ -1,11 +1,12 @@
 /**
- * Database connection layer for the web frontend
+ * Database connection layer for the web frontend (Single DB Owner)
  *
- * This module provides access to the HypeDelta database stores
- * for use in Next.js API routes and Server Components.
+ * Sole owner of PostgreSQL connections, reads, and writes in `apps/web`.
+ * Never instantiate `new Pool()` or execute raw SQL writes outside this module.
  */
 
 import pg from "pg";
+import { clampInt } from "@hypedelta/core";
 import { isValidClaimId } from "./claim-href";
 import {
   authorSideSqlCase,
@@ -65,7 +66,7 @@ function getPool(): InstanceType<typeof Pool> {
 export async function query<T>(sql: string, params?: unknown[]): Promise<T[]> {
   const client = getPool();
   const result = await client.query(sql, params);
-  return result.rows;
+  return result.rows as T[];
 }
 
 /** Default bound for readiness SELECT 1 — keep probes fast. */
@@ -231,16 +232,14 @@ export async function getClaims(options: {
 }): Promise<{ claims: Claim[]; total: number }> {
   const { topic, author, authorCategory, claimType, search, days = 30, limit = 50, offset = 0 } = options;
 
-  // Input validation
-  const safeDays = Math.max(1, Math.min(365, Math.floor(Number(days) || 30)));
-  const safeLimit = Math.max(1, Math.min(500, Math.floor(Number(limit) || 50)));
-  const safeOffset = Math.max(0, Math.floor(Number(offset) || 0));
+  const safeDays = clampInt(days, 30, 1, 365);
+  const safeLimit = clampInt(limit, 50, 1, 500);
+  const safeOffset = clampInt(offset, 0, 0, 1_000_000);
 
   const conditions: string[] = [];
   const params: unknown[] = [];
   let paramIndex = 1;
 
-  // Date filter - parameterized to prevent SQL injection
   conditions.push(`e.extracted_at > NOW() - make_interval(days => $${paramIndex++})`);
   params.push(safeDays);
 
@@ -266,7 +265,6 @@ export async function getClaims(options: {
   }
 
   if (search && search.trim()) {
-    // Use ILIKE for case-insensitive text search
     conditions.push(`e.claim_text ILIKE $${paramIndex++}`);
     params.push(`%${search.trim()}%`);
   }
@@ -274,7 +272,6 @@ export async function getClaims(options: {
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
   const fromClause = CLAIM_FROM_JOIN;
 
-  // Get total count
   const countResult = await queryOne<{ count: string }>(
     `SELECT COUNT(*) as count ${fromClause} ${whereClause}`,
     params
@@ -300,7 +297,7 @@ export async function getClaimFacets(options: {
   author?: string;
 } = {}): Promise<{ topics: string[]; types: string[] }> {
   const { search, days = 30, author } = options;
-  const safeDays = Math.max(1, Math.min(365, Math.floor(Number(days) || 30)));
+  const safeDays = clampInt(days, 30, 1, 365);
   const conditions: string[] = [`e.extracted_at > NOW() - make_interval(days => $1)`];
   const params: unknown[] = [safeDays];
   let paramIndex = 2;
@@ -334,7 +331,7 @@ export async function getClaimFacets(options: {
 }
 
 export async function getClaimsByTopic(topic: string, days = 30): Promise<Claim[]> {
-  const safeDays = Math.max(1, Math.min(365, Math.floor(Number(days) || 30)));
+  const safeDays = clampInt(days, 30, 1, 365);
   return query<Claim>(
     `SELECT
        ${CLAIM_SELECT_PROJECTION}
@@ -349,10 +346,7 @@ export async function getLiveEvidenceLedger(options: {
   limit?: number;
   now?: Date;
 } = {}): Promise<{ cards: LiveEvidenceCard[]; summary: LiveLedgerSummary }> {
-  const safeLimit = Math.max(
-    1,
-    Math.min(LIVE_LEDGER_MAX, Math.floor(Number(options.limit) || 20)),
-  );
+  const safeLimit = clampInt(options.limit, 20, 1, LIVE_LEDGER_MAX);
   const now = options.now ?? new Date();
   const [candidateRows, rows] = await Promise.all([
     query<LiveLedgerSummaryCandidate>(
@@ -405,14 +399,14 @@ export async function getClaimDetail(id: string): Promise<LiveEvidenceCard | nul
 export interface TopicStats {
   topic: string;
   claim_count: number;
-  avg_bullishness: number;
+  avg_bullishness: number | null;
   lab_count: number;
   critic_count: number;
   other_count: number;
 }
 
 export async function getTopicStats(days = 30): Promise<TopicStats[]> {
-  const safeDays = Math.max(1, Math.min(365, Math.floor(Number(days) || 30)));
+  const safeDays = clampInt(days, 30, 1, 365);
   return query<TopicStats>(
     `SELECT
        topic,
@@ -448,7 +442,6 @@ export interface SynthesisResult {
     overhyped?: Array<{ topic: string; delta: number; reason: string }>;
     underhyped?: Array<{ topic: string; delta: number; reason: string }>;
   } | null;
-  // Computed fields
   period_start: string;
   period_end: string;
   created_at: string;
@@ -463,33 +456,32 @@ interface RawSynthesisRow {
   digest: unknown;
 }
 
-/**
- * Transform a raw synthesis_results row into the shape the UI expects:
- * digest -> digest_markdown, remapped hype_assessment fields, and computed
- * period_start/period_end/created_at.
- */
 function mapSynthesisRow(result: RawSynthesisRow): SynthesisResult {
   const generatedAt = new Date(result.generated_at);
   const lookbackDays = result.lookback_days || 7;
   const periodStart = new Date(generatedAt);
   periodStart.setDate(periodStart.getDate() - lookbackDays);
 
-  // Map the hype_assessment fields from DB format to expected format.
-  // DB uses overhypedTopics/underhypedTopics, UI expects overhyped/underhyped.
   const rawHype = result.hype_assessment as Record<string, unknown> | null;
-  const hypeAssessment: SynthesisResult['hype_assessment'] = rawHype ? {
-    overallSentiment: rawHype.overallFieldSentiment as number | undefined,
-    overhyped: (rawHype.overhypedTopics as Array<{ topic: string; score: number; reasoning: string }> | undefined)?.map(t => ({
-      topic: t.topic,
-      delta: t.score,
-      reason: t.reasoning,
-    })),
-    underhyped: (rawHype.underhypedTopics as Array<{ topic: string; score: number; reasoning: string }> | undefined)?.map(t => ({
-      topic: t.topic,
-      delta: t.score,
-      reason: t.reasoning,
-    })),
-  } : null;
+  const hypeAssessment: SynthesisResult["hype_assessment"] = rawHype
+    ? {
+        overallSentiment: rawHype.overallFieldSentiment as number | undefined,
+        overhyped: (
+          rawHype.overhypedTopics as Array<{ topic: string; score: number; reasoning: string }> | undefined
+        )?.map((t) => ({
+          topic: t.topic,
+          delta: t.score,
+          reason: t.reasoning,
+        })),
+        underhyped: (
+          rawHype.underhypedTopics as Array<{ topic: string; score: number; reasoning: string }> | undefined
+        )?.map((t) => ({
+          topic: t.topic,
+          delta: t.score,
+          reason: t.reasoning,
+        })),
+      }
+    : null;
 
   return {
     id: result.id,
@@ -515,7 +507,7 @@ export async function getLatestSynthesis(): Promise<SynthesisResult | null> {
 }
 
 export async function getSynthesisHistory(count = 10): Promise<SynthesisResult[]> {
-  const safeCount = Math.max(1, Math.min(100, Math.floor(Number(count) || 10)));
+  const safeCount = clampInt(count, 10, 1, 100);
   const rows = await query<RawSynthesisRow>(
     `SELECT * FROM synthesis_results
      ORDER BY generated_at DESC
@@ -526,7 +518,7 @@ export async function getSynthesisHistory(count = 10): Promise<SynthesisResult[]
 }
 
 // ============================================================================
-// SOURCES
+// SOURCES (SINGLE OWNER FOR WEB READS & WRITES)
 // ============================================================================
 
 export interface Source {
@@ -543,15 +535,97 @@ export interface Source {
 }
 
 export async function getSources(): Promise<Source[]> {
-  return query<Source>(
-    `SELECT * FROM sources ORDER BY type, identifier`
+  return query<Source>(`SELECT * FROM sources ORDER BY type, identifier`);
+}
+
+export interface SourceUpdatePatch {
+  is_active?: boolean;
+  fetch_frequency_hours?: number;
+  author_name?: string | null;
+  category?: string | null;
+}
+
+export async function updateSource(
+  sourceId: number,
+  patch: SourceUpdatePatch
+): Promise<Source | null> {
+  const updates: string[] = [];
+  const values: unknown[] = [];
+  let paramIndex = 1;
+
+  if (typeof patch.is_active === "boolean") {
+    updates.push(`is_active = $${paramIndex++}`);
+    values.push(patch.is_active);
+  }
+
+  if (patch.fetch_frequency_hours !== undefined) {
+    updates.push(`fetch_frequency_hours = $${paramIndex++}`);
+    values.push(patch.fetch_frequency_hours);
+  }
+
+  if (patch.author_name !== undefined) {
+    updates.push(`author_name = $${paramIndex++}`);
+    values.push(patch.author_name || null);
+  }
+
+  if (patch.category !== undefined) {
+    updates.push(`category = $${paramIndex++}`);
+    values.push(patch.category || null);
+  }
+
+  if (updates.length === 0) {
+    return null;
+  }
+
+  values.push(sourceId);
+  return queryOne<Source>(
+    `UPDATE sources SET ${updates.join(", ")} WHERE id = $${paramIndex} RETURNING *`,
+    values
   );
 }
 
-export async function getActiveSources(): Promise<Source[]> {
-  return query<Source>(
-    `SELECT * FROM sources WHERE is_active = true ORDER BY type, identifier`
-  );
+export type DeleteSourceResult = "deleted" | "has_content" | "not_found";
+
+/**
+ * Atomically delete a source iff it exists and has no associated content rows.
+ * Eliminates the check-then-delete TOCTOU race.
+ */
+export async function deleteSourceIfUnused(sourceId: number): Promise<DeleteSourceResult> {
+  try {
+    const row = await queryOne<{ existed: boolean; has_content: boolean; deleted: boolean }>(
+      `WITH target AS (
+         SELECT id, EXISTS(SELECT 1 FROM content WHERE source_id = $1) AS has_content
+         FROM sources
+         WHERE id = $1
+       ),
+       deleted_rows AS (
+         DELETE FROM sources
+         WHERE id IN (SELECT id FROM target WHERE NOT has_content)
+         RETURNING id
+       )
+       SELECT
+         EXISTS(SELECT 1 FROM target) AS existed,
+         COALESCE((SELECT has_content FROM target), false) AS has_content,
+         EXISTS(SELECT 1 FROM deleted_rows) AS deleted`,
+      [sourceId]
+    );
+
+    if (!row || !row.existed) return "not_found";
+    if (row.has_content && !row.deleted) return "has_content";
+    return "deleted";
+  } catch (error) {
+    // Under READ COMMITTED, a concurrent content INSERT can race between the CTE
+    // snapshot and DELETE's FK trigger check, raising SQLSTATE 23503.
+    if (
+      typeof error === "object" &&
+      error !== null &&
+      "code" in error &&
+      (error as { code?: unknown }).code === "23503"
+    ) {
+      return "has_content";
+    }
+    throw error;
+  }
 }
 
 // ============================================================================
@@ -607,7 +681,7 @@ interface ResearcherQueryRow {
 }
 
 export async function getResearchers(days = RESEARCHER_PUBLIC_WINDOW_DAYS): Promise<ResearcherStats[]> {
-  const safeDays = Math.max(1, Math.min(365, Math.floor(Number(days) || RESEARCHER_PUBLIC_WINDOW_DAYS)));
+  const safeDays = clampInt(days, RESEARCHER_PUBLIC_WINDOW_DAYS, 1, 365);
   const researchers = await query<ResearcherQueryRow>(
     `SELECT
        r.slug as handle,
@@ -670,7 +744,7 @@ export async function getResearcherClaims(
   author: string,
   days = RESEARCHER_PUBLIC_WINDOW_DAYS
 ): Promise<Claim[]> {
-  const safeDays = Math.max(1, Math.min(365, Math.floor(Number(days) || RESEARCHER_PUBLIC_WINDOW_DAYS)));
+  const safeDays = clampInt(days, RESEARCHER_PUBLIC_WINDOW_DAYS, 1, 365);
   // Get claims via content->source join with canonical provenance projection
   return query<Claim>(
     `SELECT
@@ -708,8 +782,7 @@ export async function getPredictions(options: {
 }): Promise<Prediction[]> {
   const { status, author, limit = 50 } = options;
 
-  // Input validation
-  const safeLimit = Math.max(1, Math.min(200, Math.floor(Number(limit) || 50)));
+  const safeLimit = clampInt(limit, 50, 1, 200);
 
   const conditions: string[] = [];
   const params: unknown[] = [];
@@ -864,6 +937,131 @@ export async function getResearcherPredictions(
      ORDER BY p.made_at DESC`,
     [handle, safeDays],
   );
+}
+
+// ============================================================================
+// ADMIN ACTIVITY & DIAGNOSTICS (SHARED SINGLETON POOL)
+// ============================================================================
+
+export interface ActivityItem {
+  id: string;
+  type: "fetch" | "process" | "synthesis";
+  timestamp: string;
+  details: string;
+  count?: number;
+}
+
+export interface DailyClaimStat {
+  day: string;
+  claims: string;
+}
+
+export interface DatabaseInfo {
+  pg_version: string;
+  db_name: string;
+  db_size: string;
+  connections: number;
+}
+
+export async function getRecentActivity(): Promise<ActivityItem[]> {
+  try {
+    const [fetchActivity, claimActivity, synthesisActivity] = await Promise.all([
+      query<{ hour: string; count: string }>(
+        `SELECT
+           date_trunc('hour', fetched_at) as hour,
+           COUNT(*) as count
+         FROM content
+         WHERE fetched_at > NOW() - INTERVAL '7 days'
+         GROUP BY date_trunc('hour', fetched_at)
+         ORDER BY hour DESC
+         LIMIT 20`
+      ),
+      query<{ hour: string; count: string }>(
+        `SELECT
+           date_trunc('hour', extracted_at) as hour,
+           COUNT(*) as count
+         FROM extracted_claims
+         WHERE extracted_at > NOW() - INTERVAL '7 days'
+         GROUP BY date_trunc('hour', extracted_at)
+         ORDER BY hour DESC
+         LIMIT 20`
+      ),
+      query<{ id: number; generated_at: string; lookback_days: number }>(
+        `SELECT id, generated_at, lookback_days
+         FROM synthesis_results
+         WHERE generated_at > NOW() - INTERVAL '30 days'
+         ORDER BY generated_at DESC
+         LIMIT 10`
+      ),
+    ]);
+
+    const activities: ActivityItem[] = [];
+
+    for (const row of fetchActivity) {
+      activities.push({
+        id: `fetch-${row.hour}`,
+        type: "fetch",
+        timestamp: row.hour,
+        details: `Fetched ${row.count} content items`,
+        count: parseInt(row.count, 10),
+      });
+    }
+
+    for (const row of claimActivity) {
+      activities.push({
+        id: `claims-${row.hour}`,
+        type: "process",
+        timestamp: row.hour,
+        details: `Extracted ${row.count} claims`,
+        count: parseInt(row.count, 10),
+      });
+    }
+
+    for (const row of synthesisActivity) {
+      activities.push({
+        id: `synthesis-${row.id}`,
+        type: "synthesis",
+        timestamp: row.generated_at,
+        details: `Generated synthesis (${row.lookback_days} day lookback)`,
+      });
+    }
+
+    activities.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+    return activities.slice(0, 50);
+  } catch (error) {
+    console.error("Error fetching activity:", error);
+    return [];
+  }
+}
+
+export async function getDailyClaimStats(): Promise<DailyClaimStat[]> {
+  try {
+    return await query<DailyClaimStat>(
+      `SELECT
+         date_trunc('day', extracted_at)::date as day,
+         COUNT(*) as claims
+       FROM extracted_claims
+       WHERE extracted_at > NOW() - INTERVAL '14 days'
+       GROUP BY date_trunc('day', extracted_at)::date
+       ORDER BY day DESC`
+    );
+  } catch {
+    return [];
+  }
+}
+
+export async function getDatabaseInfo(): Promise<DatabaseInfo | null> {
+  try {
+    return await queryOne<DatabaseInfo>(
+      `SELECT
+         version() as pg_version,
+         current_database() as db_name,
+         pg_size_pretty(pg_database_size(current_database())) as db_size,
+         (SELECT count(*)::int FROM pg_stat_activity WHERE datname = current_database()) as connections`
+    );
+  } catch {
+    return null;
+  }
 }
 
 // ============================================================================

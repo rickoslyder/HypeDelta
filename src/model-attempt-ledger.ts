@@ -2,10 +2,7 @@
  * Sanitized append-only model_attempts ledger.
  * Never persist prompts, source text, raw provider bodies, or keys.
  */
-import pg from 'pg';
-
-const { Pool } = pg;
-type PoolType = InstanceType<typeof Pool>;
+import { createDatabasePool, type PoolType } from './db-pool';
 
 export const MODEL_ERROR_CLASSES = [
   'dns',
@@ -131,7 +128,7 @@ export class PostgresModelAttemptStore implements ModelAttemptStore {
   private closed = false;
 
   constructor(connectionString: string) {
-    this.pool = new Pool({ connectionString });
+    this.pool = createDatabasePool(connectionString);
   }
 
   async close(): Promise<void> {

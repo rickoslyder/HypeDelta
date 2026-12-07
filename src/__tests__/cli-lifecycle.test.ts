@@ -104,6 +104,11 @@ vi.mock('../model-runtime', () => ({
 
 vi.mock('../storage', () => ({
   initializeDatabase: vi.fn().mockResolvedValue(undefined),
+  createDatabasePool: vi.fn(() => ({ end: vi.fn().mockResolvedValue(undefined) })),
+  withAdvisoryLock: vi.fn(async (_pool: unknown, _name: string, fn: () => Promise<unknown>) => ({
+    acquired: true,
+    value: await fn(),
+  })),
   SourceStore: vi.fn().mockImplementation(() => {
     const instance = {
       getByType: vi.fn().mockResolvedValue([

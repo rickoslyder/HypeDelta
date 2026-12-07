@@ -18,9 +18,22 @@ global.fetch = mockFetch;
 
 const nitterParseURL = vi.hoisted(() => vi.fn());
 
+vi.mock('node:child_process', () => ({
+  exec: vi.fn((cmd, callback) => {
+    callback(null, JSON.stringify({ entries: [] }), '');
+  }),
+  execFile: vi.fn((_file, _args, _options, callback) => {
+    callback(null, '', '');
+  }),
+  execSync: vi.fn(() => ''),
+}));
+
 vi.mock('child_process', () => ({
   exec: vi.fn((cmd, callback) => {
     callback(null, JSON.stringify({ entries: [] }), '');
+  }),
+  execFile: vi.fn((_file, _args, _options, callback) => {
+    callback(null, '', '');
   }),
   execSync: vi.fn(() => ''),
 }));

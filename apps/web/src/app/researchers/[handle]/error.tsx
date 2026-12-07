@@ -36,7 +36,7 @@ export default function ResearcherError({
         </CardHeader>
         <CardContent className="space-y-4">
           <p className="text-sm text-muted-foreground">
-            There was an error loading this researcher's data. This could be due
+            There was an error loading this researcher&apos;s data. This could be due
             to a database connection issue or the researcher not being found.
           </p>
           {error.digest && (

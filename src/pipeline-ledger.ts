@@ -2,7 +2,7 @@
  * Focused store APIs for pipeline_runs and source_fetch_attempts.
  * Scheduler/fetcher wiring is out of scope for packet 12A.
  */
-import pg from 'pg';
+import { createDatabasePool, type PoolType } from './db-pool';
 import {
   boundSourceType,
   boundTaskName,
@@ -12,9 +12,6 @@ import {
   sanitizePipelineErrorMessage,
   type PipelineErrorClass,
 } from './pipeline-error';
-
-const { Pool } = pg;
-type PoolType = InstanceType<typeof Pool>;
 
 export interface PipelineRunRecordInput {
   taskName: string;
@@ -111,7 +108,7 @@ export class PipelineRunStore {
   private pool: PoolType;
 
   constructor(connectionString: string) {
-    this.pool = new Pool({ connectionString });
+    this.pool = createDatabasePool(connectionString);
   }
 
   async record(input: PipelineRunRecordInput): Promise<number> {
@@ -177,7 +174,7 @@ export class SourceFetchAttemptStore {
   private pool: PoolType;
 
   constructor(connectionString: string) {
-    this.pool = new Pool({ connectionString });
+    this.pool = createDatabasePool(connectionString);
   }
 
   async record(input: SourceFetchAttemptInput): Promise<number> {

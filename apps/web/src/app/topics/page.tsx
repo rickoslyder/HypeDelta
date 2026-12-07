@@ -4,6 +4,7 @@ import { Badge } from "@/components/ui/badge";
 import { Tooltip, TooltipTrigger, TooltipContent } from "@/components/ui/tooltip";
 import { EmptyState } from "@/components/ui/empty-state";
 import { getTopicStats } from "@/lib/db";
+import { safeBullishness } from "@hypedelta/core";
 import { TrendingUp, Users, FlaskConical, ArrowUpDown, HelpCircle } from "lucide-react";
 
 export const dynamic = "force-dynamic";
@@ -87,7 +88,7 @@ export default async function TopicsPage({ searchParams }: TopicsPageProps) {
       <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
         {topics.map((topic) => {
           const totalClaims = Number(topic.claim_count);
-          const bullishness = Number(topic.avg_bullishness) || 0.5;
+          const bullishness = safeBullishness(topic.avg_bullishness);
           const labCount = Number(topic.lab_count);
           const criticCount = Number(topic.critic_count);
           const labRatio = totalClaims > 0 ? labCount / totalClaims : 0.5;

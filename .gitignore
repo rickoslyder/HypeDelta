@@ -31,6 +31,9 @@ coverage/
 digest-*.md
 digest_output.md
 dist/
+formal/lean/.lake/
+formal/tla/states/
+formal/tla/*_TTrace_*
 mnt/
 node_modules/
 npm-debug.log*

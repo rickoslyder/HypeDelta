@@ -40,10 +40,12 @@ const turbopackSharedSrc = (name: string) =>
   path.relative(__dirname, sharedSrcFile(name)).split(path.sep).join("/");
 
 const sharedAliases = {
+  "@hypedelta/core": "core/index.ts",
   "@hypedelta/types": "types.ts",
   "@hypedelta/storage": "storage.ts",
   "@hypedelta/author-side": "author-side.ts",
   "@hypedelta/researcher-identity": "researcher-identity.ts",
+  "@hypedelta/topic-synthesis": "topic-synthesis.ts",
 } as const;
 
 const nextConfig: NextConfig = {
@@ -62,7 +64,8 @@ const nextConfig: NextConfig = {
   // Allow pg and other Node.js modules in server components
   serverExternalPackages: ["pg"],
 
-  // Turbopack configuration (Next.js 16+)
+  // Turbopack configuration (Next.js 16+):
+  // Relative resolveAlias paths with monorepo root so Turbopack bundles @hypedelta/* cleanly.
   turbopack: {
     root: repoRoot,
     resolveAlias: Object.fromEntries(
