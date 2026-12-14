@@ -206,7 +206,7 @@ describe('010 topic taxonomy migration SQL', () => {
     ]);
     expect(versions).toEqual([...versions].sort());
     expect(versions).toContain('010');
-    expect(versions.at(-1)).toBe('010');
+    expect(versions[9]).toBe('010');
 
     const m010 = MIGRATIONS.find((m) => m.version === '010');
     expect(m010).toBeDefined();

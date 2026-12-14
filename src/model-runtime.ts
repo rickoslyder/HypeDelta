@@ -12,7 +12,8 @@ export function productionModelEnv(
 ): Record<string, string | undefined> {
   return {
     DEEPSEEK_API_KEY: env.DEEPSEEK_API_KEY,
-    KIMI_CODING_API_KEY: env.KIMI_CODING_API_KEY,
+    HYPEDELTA_ZAI_PLAN_TOKEN: env.HYPEDELTA_ZAI_PLAN_TOKEN,
+    HYPEDELTA_OPENROUTER_API_KEY: env.HYPEDELTA_OPENROUTER_API_KEY,
   };
 }
 

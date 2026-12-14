@@ -180,7 +180,7 @@ describe('AIIntelFetcher', () => {
       const result = await (fetcher as any).fetchArxiv('cs.AI');
 
       expect(mockFetch).toHaveBeenCalledWith(
-        expect.stringContaining('export.arxiv.org')
+        expect.stringContaining('https://export.arxiv.org'), expect.objectContaining({signal: expect.any(AbortSignal)})
       );
       expect(Array.isArray(result)).toBe(true);
     });
@@ -219,7 +219,7 @@ describe('AIIntelFetcher', () => {
       );
 
       expect(mockFetch).toHaveBeenCalledWith(
-        expect.stringContaining('bsky.app')
+        expect.stringContaining('bsky.app'), expect.objectContaining({signal: expect.any(AbortSignal)})
       );
       expect(Array.isArray(result)).toBe(true);
     });

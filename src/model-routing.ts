@@ -1,13 +1,15 @@
 /**
  * Fail-closed per-stage model router.
- * Exact lane pins, one raw fetch attempt, no retry/fallback.
+ * One attempt per provider. A primary failure permits one receipted DeepSeek fallback.
  * Never log or return keys, rendered prompts, source text, or raw bodies.
  */
+import { completeViaPlan, PLAN_MODEL } from './coding-plan';
 import { createHash } from 'node:crypto';
 import type { ModelAttemptReceipt, ModelErrorClass } from './model-attempt-ledger';
 
 export const DEFAULT_DEEPSEEK_BASE_URL = 'https://api.deepseek.com';
-export const DEFAULT_KIMI_CODING_BASE_URL = 'https://api.kimi.com/coding/v1';
+
+export const DEFAULT_OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1';
 
 const DEFAULT_MAX_RESPONSE_BYTES = 256 * 1024;
 
@@ -23,48 +25,47 @@ export const STAGES = Object.freeze([
 export type Stage = (typeof STAGES)[number];
 
 export interface StageLane {
-  readonly provider: 'deepseek' | 'kimi-coding';
+  readonly provider: 'deepseek' | 'zai-plan' | 'openrouter';
   readonly model: string;
-  readonly credentialClass: 'deepseek_api_key' | 'kimi_code_subscription';
+  readonly credentialClass: 'deepseek_api_key' | 'zai_coding_plan' | 'openrouter_free';
   readonly json: boolean;
 }
 
 const DEEPSEEK_JSON_LANE: StageLane = Object.freeze({
   provider: 'deepseek',
-  model: 'deepseek-v4-flash',
+  model: 'deepseek-flash',
   credentialClass: 'deepseek_api_key',
   json: true,
 });
 
-const KIMI_JSON_LANE: StageLane = Object.freeze({
-  provider: 'kimi-coding',
-  model: 'kimi-k3',
-  credentialClass: 'kimi_code_subscription',
+const GLM: StageLane = Object.freeze({
+  provider: 'zai-plan',
+  model: PLAN_MODEL,
+  credentialClass: 'zai_coding_plan',
+  json: true,
+});
+const MUSE: StageLane = Object.freeze({
+  provider: 'openrouter',
+  model: 'meta/muse-ember-1.1:free',
+  credentialClass: 'openrouter_free',
   json: true,
 });
 
-const KIMI_TEXT_LANE: StageLane = Object.freeze({
-  provider: 'kimi-coding',
-  model: 'kimi-k3',
-  credentialClass: 'kimi_code_subscription',
-  json: false,
-});
-
 export const STAGE_LANES: Readonly<Record<Stage, StageLane>> = Object.freeze({
-  filter: DEEPSEEK_JSON_LANE,
-  extraction: DEEPSEEK_JSON_LANE,
+  filter: GLM,
+  extraction: GLM,
   quote_backfill: DEEPSEEK_JSON_LANE,
-  synthesis: KIMI_JSON_LANE,
-  hype_assessment: KIMI_JSON_LANE,
-  digest: KIMI_TEXT_LANE,
+  synthesis: MUSE,
+  hype_assessment: MUSE,
+  digest: Object.freeze({ ...MUSE, json: false }),
 });
 
 /**
  * Code-owned abort budgets. No env override.
  * Filter stays short (high-volume classify). Extraction/quote_backfill allow
- * longer JSON generation. Kimi synthesis/hype/digest need the longest bounded
+ * longer JSON generation. Muse synthesis/hype/digest need the longest bounded
  * window. Cap is 120s so a hung provider occupies one attempt, not an unbounded
- * worker slot (one attempt, no retry/fallback).
+ * worker slot (per provider).
  */
 export const STAGE_TIMEOUT_MS: Readonly<Record<Stage, number>> = Object.freeze({
   filter: 30_000,
@@ -81,13 +82,10 @@ export function resolveStageTimeoutMs(stage: Stage, overrideMs?: number): number
 
 export interface ModelRoutingConfig {
   deepseekBaseUrl: string;
-  kimiCodingBaseUrl: string;
+  openrouterBaseUrl: string;
 }
 
-const configSecrets = new WeakMap<
-  ModelRoutingConfig,
-  { deepseekApiKey: string; kimiCodingApiKey: string }
->();
+const configSecrets = new WeakMap<ModelRoutingConfig, Record<StageLane['provider'], string | undefined>>();
 
 export interface ChatMessage {
   role: string;
@@ -98,6 +96,7 @@ export interface CompleteRequest {
   messages: ChatMessage[];
   promptTemplateId: string;
   promptVersion: string;
+  validate?: (text: string) => boolean;
 }
 
 export interface CompleteResult {
@@ -120,6 +119,7 @@ export interface StageModelRouterOptions {
     record(receipt: ModelAttemptReceipt): Promise<number>;
   };
   fetch?: typeof fetch;
+  plan?: typeof completeViaPlan;
   /** Test/operator abort override for every stage. Production omits this. */
   timeoutMs?: number;
   maxResponseBytes?: number;
@@ -134,16 +134,17 @@ function requireKey(env: Record<string, string | undefined>, name: string): stri
   return value;
 }
 
-export function loadModelRoutingConfig(
-  env: Record<string, string | undefined>,
-): ModelRoutingConfig {
+export function loadModelRoutingConfig(env: Record<string, string | undefined>): ModelRoutingConfig {
   const deepseekApiKey = requireKey(env, 'DEEPSEEK_API_KEY');
-  const kimiCodingApiKey = requireKey(env, 'KIMI_CODING_API_KEY');
   const cfg: ModelRoutingConfig = {
     deepseekBaseUrl: DEFAULT_DEEPSEEK_BASE_URL,
-    kimiCodingBaseUrl: DEFAULT_KIMI_CODING_BASE_URL,
+    openrouterBaseUrl: DEFAULT_OPENROUTER_BASE_URL,
   };
-  configSecrets.set(cfg, { deepseekApiKey, kimiCodingApiKey });
+  configSecrets.set(cfg, {
+    deepseek: deepseekApiKey,
+    'zai-plan': env.HYPEDELTA_ZAI_PLAN_TOKEN?.trim(),
+    openrouter: env.HYPEDELTA_OPENROUTER_API_KEY?.trim(),
+  });
   return cfg;
 }
 
@@ -176,7 +177,12 @@ function classifyFetchFailure(err: unknown): ModelErrorClass {
   const shape = err as { name?: string; code?: string; cause?: { code?: string } };
   const name = shape?.name;
   const code = shape?.code ?? shape?.cause?.code;
-  if (name === 'AbortError' || code === 'ABORT_ERR' || code === 'ETIMEDOUT' || code === 'UND_ERR_CONNECT_TIMEOUT') {
+  if (
+    name === 'AbortError' ||
+    code === 'ABORT_ERR' ||
+    code === 'ETIMEDOUT' ||
+    code === 'UND_ERR_CONNECT_TIMEOUT'
+  ) {
     return 'timeout';
   }
   if (code === 'ENOTFOUND' || code === 'EAI_AGAIN' || code === 'EAI_NONAME' || code === 'ENETUNREACH') {
@@ -239,6 +245,7 @@ async function readBoundedBody(
 export class StageModelRouter {
   private readonly config: ModelRoutingConfig;
   private readonly store: { record(receipt: ModelAttemptReceipt): Promise<number> };
+  private readonly plan: typeof completeViaPlan;
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutOverrideMs: number | undefined;
   private readonly maxResponseBytes: number;
@@ -247,6 +254,7 @@ export class StageModelRouter {
   constructor(opts: StageModelRouterOptions) {
     this.config = loadModelRoutingConfig(opts.env);
     this.store = opts.store;
+    this.plan = opts.plan ?? completeViaPlan;
     this.fetchImpl = opts.fetch ?? fetch;
     this.timeoutOverrideMs = opts.timeoutMs;
     this.maxResponseBytes = opts.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
@@ -258,19 +266,31 @@ export class StageModelRouter {
     if (!lane) {
       throw new ModelRoutingError('internal');
     }
-    const secrets = configSecrets.get(this.config);
-    if (!secrets) {
-      throw new ModelRoutingError('internal');
-    }
-    const apiKey =
-      lane.provider === 'deepseek' ? secrets.deepseekApiKey : secrets.kimiCodingApiKey;
-    const baseUrl =
-      lane.provider === 'deepseek' ? this.config.deepseekBaseUrl : this.config.kimiCodingBaseUrl;
-    const url = chatCompletionsUrl(baseUrl);
+    const primary = await this.attempt(stage, request, lane, null);
+    if (primary.ok) return primary.result;
+    if (lane.provider === 'deepseek') throw primary.error;
+    const fallback = await this.attempt(
+      stage,
+      request,
+      { ...DEEPSEEK_JSON_LANE, json: lane.json },
+      primary.id,
+    );
+    if (!fallback.ok) throw fallback.error;
+    return fallback.result;
+  }
+
+  private async attempt(stage: Stage, request: CompleteRequest, lane: StageLane, fallbackFor: number | null) {
+    const apiKey = configSecrets.get(this.config)?.[lane.provider];
     const body: Record<string, unknown> = {
       model: lane.model,
       messages: request.messages,
     };
+    if (lane.provider === 'openrouter') {
+      body.provider = { allow_fallbacks: false, max_price: { prompt: 0, completion: 0 } };
+      body.reasoning = { effort: 'low' };
+    } else if (lane.provider === 'deepseek') {
+      body.thinking = { type: 'disabled' };
+    }
     if (lane.json) {
       body.response_format = { type: 'json_object' };
     }
@@ -287,20 +307,32 @@ export class StageModelRouter {
     let completionTokens: number | null = null;
     let totalTokens: number | null = null;
     let content: string | null = null;
+    let id: number;
 
     try {
+      if (!apiKey) throw new ModelRoutingError('auth');
       let response: Response;
       try {
-        response = await this.fetchImpl(url, {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            authorization: `Bearer ${apiKey}`,
-          },
-          body: JSON.stringify(body),
-          signal: controller.signal,
-        });
+        if (lane.provider === 'zai-plan') {
+          if (request.messages.length !== 1 || request.messages[0].role !== 'user') {
+            throw new ModelRoutingError('internal');
+          }
+          response = await this.plan(apiKey, request.messages[0].content, controller.signal);
+        } else {
+          const url = chatCompletionsUrl(this.config[`${lane.provider}BaseUrl`]);
+          response = await this.fetchImpl(url, {
+            method: 'POST',
+            redirect: 'error',
+            headers: {
+              'content-type': 'application/json',
+              authorization: `Bearer ${apiKey}`,
+            },
+            body: JSON.stringify(body),
+            signal: controller.signal,
+          });
+        }
       } catch (err) {
+        if (err instanceof ModelRoutingError) throw err;
         errorClass = classifyFetchFailure(err);
         throw new ModelRoutingError(errorClass);
       }
@@ -340,7 +372,7 @@ export class StageModelRouter {
 
       if (typeof echoedModel === 'string') {
         effectiveProvider = lane.provider;
-        effectiveModel = echoedModel;
+        effectiveModel = echoedModel.slice(0, 64);
       }
       const usage = readUsage(obj);
       promptTokens = usage.promptTokens;
@@ -359,14 +391,12 @@ export class StageModelRouter {
         errorClass = 'parse';
         throw new ModelRoutingError(errorClass);
       }
+      if (!rawContent.trim() || (request.validate && !request.validate(rawContent))) {
+        throw new ModelRoutingError('schema');
+      }
       content = rawContent;
     } catch (err) {
-      if (err instanceof ModelRoutingError) {
-        errorClass = err.errorClass;
-        throw err;
-      }
-      errorClass = classifyFetchFailure(err);
-      throw new ModelRoutingError(errorClass);
+      errorClass = err instanceof ModelRoutingError ? err.errorClass : classifyFetchFailure(err);
     } finally {
       clearTimeout(timer);
       if (content == null && errorClass == null) {
@@ -375,6 +405,7 @@ export class StageModelRouter {
       const finishedAt = this.now();
       const receipt: ModelAttemptReceipt = {
         stage,
+        fallbackFor,
         requestedProvider: lane.provider,
         requestedModel: lane.model,
         effectiveProvider,
@@ -391,12 +422,12 @@ export class StageModelRouter {
         completionTokens,
         totalTokens,
       };
-      await this.store.record(receipt);
+      id = await this.store.record(receipt);
     }
 
     if (content == null) {
-      throw new ModelRoutingError('internal');
+      return { ok: false as const, id, error: new ModelRoutingError(errorClass ?? 'internal') };
     }
-    return { content };
+    return { ok: true as const, result: { content } };
   }
 }

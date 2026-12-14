@@ -64,6 +64,10 @@ COPY --chown=node:node --from=builder /app/dist ./dist
 COPY --chown=node:node data/sources.json ./data/sources.json
 COPY --chown=node:node .claude ./.claude
 
+# Supported Z.ai Coding Plan client, invoked without tools or session storage.
+RUN node node_modules/@anthropic-ai/claude-code/install.cjs \
+  && node_modules/@anthropic-ai/claude-code/bin/claude.exe --version
+
 # Writable digest output dir; owned by node without recursive /app rewrite
 RUN install -d -o node -g node /app/data/digests
 

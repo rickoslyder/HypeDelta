@@ -49,7 +49,8 @@ function validModel(overrides = {}) {
           DATABASE_URL: 'postgresql://u:***@postgres:5432/ai_intel',
           TWITTER_API_KEY: 'ci-twitter',
           DEEPSEEK_API_KEY: 'ci-deepseek',
-          KIMI_CODING_API_KEY: 'ci-kimi',
+          HYPEDELTA_ZAI_PLAN_TOKEN: 'ci-zai',
+          HYPEDELTA_OPENROUTER_API_KEY: 'ci-muse',
           WORKER_RUN_INITIAL_CYCLE: 'false',
           OLLAMA_URL: 'http://ollama:11434',
         },
@@ -237,18 +238,17 @@ describe('verifyProductionCompose — independent fail cases', () => {
     expect(r.errors.join('\n')).not.toContain('ci-twitter');
   });
 
-  it('fails missing DEEPSEEK_API_KEY or KIMI_CODING_API_KEY on worker', () => {
+  it('fails missing DeepSeek but permits missing primary keys during recovery on worker', () => {
     const missingDs = clone(validModel());
     delete missingDs.services.worker.environment.DEEPSEEK_API_KEY;
     const ds = verifyProductionCompose(missingDs);
     expect(ds.ok).toBe(false);
     expect(ds.errors.some((e: string) => /DEEPSEEK_API_KEY/i.test(e))).toBe(true);
 
-    const missingKimi = clone(validModel());
-    delete missingKimi.services.worker.environment.KIMI_CODING_API_KEY;
-    const kimi = verifyProductionCompose(missingKimi);
-    expect(kimi.ok).toBe(false);
-    expect(kimi.errors.some((e: string) => /KIMI_CODING_API_KEY/i.test(e))).toBe(true);
+    const degraded = clone(validModel());
+    delete degraded.services.worker.environment.HYPEDELTA_ZAI_PLAN_TOKEN;
+    delete degraded.services.worker.environment.HYPEDELTA_OPENROUTER_API_KEY;
+    expect(verifyProductionCompose(degraded).ok).toBe(true);
   });
 
   it('fails missing or wrong worker OLLAMA_URL', () => {
@@ -273,6 +273,7 @@ describe('verifyProductionCompose — independent fail cases', () => {
       'ANTHROPIC_API_KEY',
       'DEEPSEEK_BASE_URL',
       'KIMI_CODING_BASE_URL',
+      'KIMI_CODING_API_KEY',
     ]) {
       const m = clone(validModel());
       m.services.worker.environment[key] = 'should-not-pass';

@@ -123,7 +123,7 @@ describe('worker Dockerfile release contract', () => {
     expect(df).toMatch(/^\s*USER\s+node\s*$/m);
 
     // No secrets baked in
-    expect(df).not.toMatch(/CLAUDE_CODE_OAUTH_TOKEN|TWITTER_API_KEY|GLM_API_KEY|ADMIN_PASSWORD|POSTGRES_PASSWORD|DEEPSEEK_API_KEY|KIMI_CODING_API_KEY|ANTHROPIC_API_KEY/);
+    expect(df).not.toMatch(/CLAUDE_CODE_OAUTH_TOKEN|TWITTER_API_KEY|GLM_API_KEY|ADMIN_PASSWORD|POSTGRES_PASSWORD|DEEPSEEK_API_KEY|KIMI_CODING_API_KEY|HYPEDELTA_ZAI_PLAN_TOKEN|HYPEDELTA_OPENROUTER_API_KEY|ANTHROPIC_API_KEY/);
     expect(df).not.toMatch(/API_KEY\s*=\s*\S+/);
   });
 
@@ -317,7 +317,6 @@ describe('production Compose release contract', () => {
       'DATABASE_URL',
       'TWITTER_API_KEY',
       'DEEPSEEK_API_KEY',
-      'KIMI_CODING_API_KEY',
       'ADMIN_PASSWORD',
       'ADMIN_SESSION_SECRET',
     ];
@@ -332,12 +331,14 @@ describe('production Compose release contract', () => {
     const workerBlock = c.split(/^\s*worker\s*:/m)[1]?.split(/^\s*web\s*:/m)[0] ?? '';
     expect(workerBlock.length).toBeGreaterThan(20);
     expect(workerBlock).toMatch(/\$\{DEEPSEEK_API_KEY:\?/);
-    expect(workerBlock).toMatch(/\$\{KIMI_CODING_API_KEY:\?/);
+    expect(workerBlock).toMatch(/HYPEDELTA_ZAI_PLAN_TOKEN/);
+    expect(workerBlock).toMatch(/HYPEDELTA_OPENROUTER_API_KEY/);
+    expect(workerBlock).not.toMatch(/KIMI_CODING_API_KEY/);
     expect(workerBlock).not.toMatch(/CLAUDE_CODE_OAUTH_TOKEN/);
     expect(workerBlock).not.toMatch(/GLM_API_KEY/);
     expect(workerBlock).not.toMatch(/ANTHROPIC_API_KEY/);
     expect(workerBlock).not.toMatch(/DEEPSEEK_BASE_URL|KIMI_CODING_BASE_URL/);
-    expect(workerBlock).not.toMatch(/deepseek-v4-flash|kimi-k3/);
+    expect(workerBlock).not.toMatch(/deepseek-flash|muse-ember|glm-5/);
     expect(workerBlock).toMatch(/OLLAMA_URL:\s*http:\/\/ollama:11434/);
     expect(workerBlock).not.toMatch(/\$\{OLLAMA_URL/);
     expect(workerBlock.replace(/OLLAMA_URL:\s*http:\/\/ollama:11434/, '')).not.toMatch(
@@ -558,7 +559,7 @@ describe('.env.example production keys', () => {
       'POSTGRES_PASSWORD',
       'TWITTER_API_KEY',
       'DEEPSEEK_API_KEY',
-      'KIMI_CODING_API_KEY',
+      'HYPEDELTA_ZAI_PLAN_TOKEN',
       'ADMIN_PASSWORD',
       'ADMIN_SESSION_SECRET',
     ]) {
@@ -567,7 +568,7 @@ describe('.env.example production keys', () => {
 
     // Active worker routing keys only — Claude is legacy/disconnected if documented.
     expect(env).toMatch(/^#?\s*DEEPSEEK_API_KEY=/m);
-    expect(env).toMatch(/^#?\s*KIMI_CODING_API_KEY=/m);
+    expect(env).toMatch(/^#?\s*HYPEDELTA_ZAI_PLAN_TOKEN=/m);
     expect(env).not.toMatch(/^\s*CLAUDE_CODE_OAUTH_TOKEN=/m);
     expect(env).not.toMatch(/^\s*ANTHROPIC_API_KEY=/m);
     expect(env).not.toMatch(/^\s*DEEPSEEK_BASE_URL=/m);
@@ -711,7 +712,7 @@ describe('CI workflow release gate contract', () => {
     expect(smoke).toMatch(/WORKER_RUN_INITIAL_CYCLE=false/);
     expect(smoke).toMatch(/DATABASE_URL=.*127\.0\.0\.1:1/);
     expect(smoke).toMatch(/DEEPSEEK_API_KEY=.*github\.run_id/);
-    expect(smoke).toMatch(/KIMI_CODING_API_KEY=.*github\.run_id/);
+    expect(smoke).toMatch(/HYPEDELTA_ZAI_PLAN_TOKEN=.*github\.run_id/);
     expect(smoke).not.toMatch(/sk-[A-Za-z0-9]{8,}/);
     expect(smoke).not.toMatch(/secrets\./);
 
@@ -745,7 +746,7 @@ describe('CI workflow release gate contract', () => {
     expect(smoke).toMatch(/WORKER_RUN_INITIAL_CYCLE=false/);
     expect(smoke).toMatch(/DATABASE_URL=.*127\.0\.0\.1:1/);
     expect(smoke).toMatch(/DEEPSEEK_API_KEY=.*github\.run_id/);
-    expect(smoke).toMatch(/KIMI_CODING_API_KEY=.*github\.run_id/);
+    expect(smoke).toMatch(/HYPEDELTA_ZAI_PLAN_TOKEN=.*github\.run_id/);
     expect(smoke).toMatch(/WORKER_HEARTBEAT_PATH/);
     expect(smoke).toMatch(/mktemp\s+-d/);
     expect(smoke).toMatch(/-v\s+"\$HB_DIR:/);
@@ -762,7 +763,7 @@ describe('CI workflow release gate contract', () => {
     expect(firstRun).not.toMatch(/--entrypoint\b/);
     expect(firstRun).toMatch(/WORKER_RUN_INITIAL_CYCLE=false/);
     expect(firstRun).toMatch(/DEEPSEEK_API_KEY/);
-    expect(firstRun).toMatch(/KIMI_CODING_API_KEY/);
+    expect(firstRun).toMatch(/HYPEDELTA_ZAI_PLAN_TOKEN/);
     expect(firstRun).toMatch(/WORKER_HEARTBEAT_PATH/);
     expect(firstRun).toMatch(/-v\s+"\$HB_DIR:/);
 

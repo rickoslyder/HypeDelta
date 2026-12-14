@@ -118,6 +118,7 @@ class OllamaEmbeddings implements EmbeddingProvider {
   async embed(text: string): Promise<number[]> {
     const response = await fetch(`${this.baseUrl}/api/embeddings`, {
       method: 'POST',
+      signal: AbortSignal.timeout(30000),
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         model: this.model,
@@ -126,7 +127,7 @@ class OllamaEmbeddings implements EmbeddingProvider {
     });
     
     if (!response.ok) {
-      throw new Error(`Ollama error: ${await response.text()}`);
+      throw new Error(`Ollama HTTP ${response.status}`);
     }
     
     const data = await response.json();
@@ -171,6 +172,7 @@ class OpenAIEmbeddings implements EmbeddingProvider {
   async embedBatch(texts: string[]): Promise<number[][]> {
     const response = await fetch('https://api.openai.com/v1/embeddings', {
       method: 'POST',
+      signal: AbortSignal.timeout(30000),
       headers: {
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${this.apiKey}`
@@ -215,6 +217,7 @@ class VoyageEmbeddings implements EmbeddingProvider {
   async embedBatch(texts: string[]): Promise<number[][]> {
     const response = await fetch('https://api.voyageai.com/v1/embeddings', {
       method: 'POST',
+      signal: AbortSignal.timeout(30000),
       headers: {
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${this.apiKey}`

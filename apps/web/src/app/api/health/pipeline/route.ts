@@ -18,6 +18,8 @@ export async function GET() {
         reasons: assessment.reasons,
         lastSynthesisDate: assessment.lastSynthesisDate,
         pendingCount: assessment.pendingCount,
+        pending30dCount: snapshot.pending30dCount,
+        lastProcessingSuccessAt: snapshot.processingLatestSuccessAt,
         overdueSourceCount: assessment.overdueSourceCount,
         lastPipelineSuccessAt: assessment.lastPipelineSuccessAt,
         lastFetchSuccessAt: assessment.lastFetchSuccessAt,

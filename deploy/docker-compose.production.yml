@@ -1,6 +1,6 @@
 # Canonical existing-production stack contract for HypeDelta.
 # Images are immutable references supplied at deploy time via WEB_IMAGE / WORKER_IMAGE.
-# Secrets are runtime-only required interpolations — no defaults.
+# Secrets are runtime-only. Missing primary credentials use the explicit DeepSeek fallback.
 #
 # Networks (external):
 #   - ai-intel-network  (private app/db/worker)
@@ -41,7 +41,8 @@ services:
       DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
       TWITTER_API_KEY: ${TWITTER_API_KEY:?TWITTER_API_KEY is required}
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:?DEEPSEEK_API_KEY is required}
-      KIMI_CODING_API_KEY: ${KIMI_CODING_API_KEY:?KIMI_CODING_API_KEY is required}
+      HYPEDELTA_ZAI_PLAN_TOKEN: ${HYPEDELTA_ZAI_PLAN_TOKEN:-}
+      HYPEDELTA_OPENROUTER_API_KEY: ${HYPEDELTA_OPENROUTER_API_KEY:-}
       # Canonical production restarts skip costly initial fetch/process by default.
       # Set WORKER_RUN_INITIAL_CYCLE=true to restore legacy startup behavior.
       WORKER_RUN_INITIAL_CYCLE: "${WORKER_RUN_INITIAL_CYCLE:-false}"

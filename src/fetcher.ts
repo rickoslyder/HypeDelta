@@ -232,6 +232,7 @@ export class AIIntelFetcher {
     this.sleepOverride = config.sleep;
     this.nowFn = config.now ?? (() => Date.now());
     this.rssParser = new Parser({
+      timeout: 30000,
       customFields: {
         item: [
           ['dc:creator', 'creator'],
@@ -283,7 +284,8 @@ export class AIIntelFetcher {
     }
 
     await Promise.all(Array.from(byType.values()).map(async (group) => {
-      for (const source of group) {
+      for (const [index, source] of group.entries()) {
+        if (index && source.type === 'arxiv') await this.sleep(3100);
         const startedAt = new Date();
         try {
           if (twitterBatchFailed?.has(source.identifier)) {
@@ -349,7 +351,7 @@ export class AIIntelFetcher {
 
           // Rate limit between same-provider sources. Skipped for twitter when the batch
           // already ran -- there is no per-source request left to pace.
-          if (!(twitterBatched && (source.type as SourceType) === 'twitter')) {
+          if (source.type !== 'arxiv' && !(twitterBatched && (source.type as SourceType) === 'twitter')) {
             await this.sleep(1000);
           }
 
@@ -1029,6 +1031,7 @@ export class AIIntelFetcher {
     `;
 
     const response = await fetch('https://www.lesswrong.com/graphql', {
+      signal: AbortSignal.timeout(30000),
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -1037,8 +1040,10 @@ export class AIIntelFetcher {
       })
     });
     
+    if (!response.ok) throw Object.assign(new Error('LessWrong HTTP error'), {status: response.status});
     const data = await response.json();
-    const posts = data.data?.posts?.results || [];
+    const posts = data.data?.posts?.results;
+    if (data.errors?.length || !Array.isArray(posts)) throw new Error('LessWrong parse failure');
     
     return posts.map((post: any) => {
       const dom = new JSDOM(post.contents?.html || '');
@@ -1080,18 +1085,25 @@ export class AIIntelFetcher {
       sortOrder: 'descending'
     });
     
-    const response = await fetch(`http://export.arxiv.org/api/query?${params}`);
+    const response = await fetch(`https://export.arxiv.org/api/query?${params}`, {
+      signal: AbortSignal.timeout(30000),
+      headers: { 'User-Agent': 'HypeDelta/1.0 (research catalog)' },
+    });
+    if (!response.ok) throw Object.assign(new Error('arXiv HTTP error'), {status: response.status});
     const xml = await response.text();
     
     const feed = await this.rssParser.parseString(xml);
     
+    if (feed.items.some(item => !item.id?.includes('/abs/') || !item.pubDate || !Number.isFinite(Date.parse(item.pubDate)))) {
+      throw new Error('arXiv parse failure');
+    }
     return feed.items.map(item => ({
       id: item.id?.split('/abs/')[1] || item.guid || '',
       source: 'arxiv',
       sourceType: 'arxiv' as SourceType,
       author: '', // arXiv author parsing is complex
       title: item.title?.replace(/\n/g, ' ').trim(),
-      content: item.summary?.replace(/\n/g, ' ').trim() || '',
+      content: (item.summary || item.contentSnippet || item.content || '').replace(/\n/g, ' ').trim(),
       url: item.id,
       publishedAt: new Date(item.pubDate || Date.now()),
       metadata: {
@@ -1108,7 +1120,8 @@ export class AIIntelFetcher {
   async fetchBluesky(handle: string, authorName?: string): Promise<RawContent[]> {
     // Use AT Protocol public API
     const response = await fetch(
-      `https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed?actor=${handle}&limit=50`
+      `https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed?actor=${encodeURIComponent(handle)}&limit=50`,
+      { signal: AbortSignal.timeout(30000) }
     );
     
     if (!response.ok) {

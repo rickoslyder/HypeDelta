@@ -1,7 +1,7 @@
 /**
  * Provider-neutral pipeline agent.
  * Convenience methods keep the existing shape; inference goes through StageModelRouter.
- * Strict stage-specific Zod parsing. No silent fallback or retries.
+ * Strict stage-specific Zod parsing. Validate before a model attempt is marked successful.
  */
 import { z } from 'zod';
 import { groupByAuthorSide } from './author-side';
@@ -22,17 +22,17 @@ import {
 } from './topic-synthesis';
 
 export const STAGE_PROMPT_VERSIONS: Record<Stage, string> = Object.freeze({
-  filter: '1',
+  filter: '2',
   extraction: '1',
   quote_backfill: '1',
-  synthesis: '1',
+  synthesis: '2',
   hype_assessment: '1',
   digest: '1',
 });
 
 const FilterAssessmentSchema = z.object({
-  idx: z.number().int().optional(),
-  relevance: z.number(),
+  idx: z.number().int().nonnegative(),
+  relevance: z.number().min(0).max(1),
   topic: z.string().min(1),
   contentType: z.string().min(1),
   authorCategory: z.string().min(1),
@@ -118,7 +118,7 @@ export class PipelineModelAgent implements PipelineAgent {
 Content items:
 ${JSON.stringify(contentWithIds, null, 2)}
 
-For each item, assess:
+Return one result per item with its original idx. For each item, assess:
 - relevance: 0.0-1.0 (how relevant to AI research)
 - topic: scaling|reasoning|agents|safety|interpretability|multimodal|rlhf|robotics|benchmarks|infrastructure|policy|general
 - contentType: prediction|research-hint|opinion|factual|critique|meta|noise
@@ -129,16 +129,24 @@ For each item, assess:
 IMPORTANT: Return ONLY valid JSON, no markdown, no explanation. Format:
 {"assessments": [{"idx": 0, "relevance": 0.8, "topic": "agents", "contentType": "opinion", "authorCategory": "lab-researcher", "isSubstantive": true, "brief": "..."}]}`;
 
+    const valid = (text: string) => {
+      const parsed = FilterResultSchema.safeParse(parseJsonObject(text));
+      if (!parsed.success) return false;
+      const rows = parsed.data.assessments;
+      return rows.length === contentWithIds.length &&
+        new Set(rows.map(r => r.idx)).size === rows.length && rows.every(r => r.idx < rows.length);
+    };
     const result = await this.router.complete('filter', {
+      validate: valid,
       messages: [{ role: 'user', content: prompt }],
       promptTemplateId: 'filter',
       promptVersion: STAGE_PROMPT_VERSIONS.filter,
     });
     const parsed = FilterResultSchema.safeParse(parseJsonObject(result.content));
     if (!parsed.success) schemaFail();
-    if (parsed.data.assessments.length !== contentWithIds.length) schemaFail();
+    if (!valid(result.content)) schemaFail();
     return {
-      assessments: parsed.data.assessments.map((assessment) => ({
+      assessments: parsed.data.assessments.sort((a, b) => a.idx - b.idx).map((assessment) => ({
         ...assessment,
         topic: normalizeTopic(assessment.topic),
       })),
@@ -199,6 +207,7 @@ IMPORTANT: Return ONLY valid JSON, no markdown, no explanation. Format:
         authorCategory: job.authorCategory,
       });
       const result = await this.router.complete('extraction', {
+        validate: text => !parseLiveExtractClaimsOutput(text, new Set([job.contentId])).failedClosed,
         messages: [{ role: 'user', content: prompt }],
         promptTemplateId: 'extraction',
         promptVersion: STAGE_PROMPT_VERSIONS.extraction,
@@ -280,9 +289,10 @@ IMPORTANT: Analyze the actual claim content to identify:
 6. Notable predictions (predictions array) - {text, author, confidence, timeframe}
 7. A synthesisNarrative - 2 paragraphs summarizing the topic
 
-Return ONLY valid JSON matching the topic-synthesis skill output format.`;
+Return only a JSON object with the named fields above, summary (string), evidenceQuality (number 0-1), hypeDelta (object with numeric delta, labSentiment and criticSentiment), topic and claimCount. Use empty arrays for absent evidence and never invent claims or attribution.`;
 
     const result = await this.router.complete('synthesis', {
+      validate: text => !toCanonicalTopicSynthesis(parseJsonObject(text), { topic, claimCount: claims.length }).unsupported,
       messages: [{ role: 'user', content: prompt }],
       promptTemplateId: 'synthesis',
       promptVersion: STAGE_PROMPT_VERSIONS.synthesis,
@@ -321,6 +331,7 @@ Return JSON with:
 IMPORTANT: Return ONLY valid JSON, no markdown.`;
 
     const result = await this.router.complete('hype_assessment', {
+      validate: text => HypeAssessmentSchema.safeParse(parseJsonObject(text)).success,
       messages: [{ role: 'user', content: prompt }],
       promptTemplateId: 'hype_assessment',
       promptVersion: STAGE_PROMPT_VERSIONS.hype_assessment,

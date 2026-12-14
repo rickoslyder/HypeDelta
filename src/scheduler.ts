@@ -278,7 +278,7 @@ export class AIIntelScheduler {
   private contentStore: ContentStore;
   private timers: Map<string, NodeJS.Timeout> = new Map();
   private running: boolean = false;
-  private inFlight: Set<string> = new Set();
+  private inFlight = new Map<string, number>();
   private processingConfig: ProcessingConfig;
   private setIntervalFn: typeof setInterval;
   private setTimeoutFn: typeof setTimeout;
@@ -374,6 +374,8 @@ export class AIIntelScheduler {
     this.scheduleFetch('youtube', SCHEDULES.youtube);
     this.scheduleFetch('blog', SCHEDULES.blogs);
     this.scheduleFetch('podcast', SCHEDULES.podcasts);
+    // Poll infrequently updated sources for due work. Respect each row's own cadence.
+    for (const type of ['arxiv', 'bluesky', 'lesswrong']) this.scheduleFetch(type, 60 * 60 * 1000);
     this.scheduleProcessing();
     this.scheduleSynthesis();
     this.scheduleWeeklyDigest();
@@ -462,13 +464,24 @@ export class AIIntelScheduler {
     name: string,
     fn: () => Promise<SchedulerTaskResult | Record<string, unknown> | void>,
   ): Promise<void> {
-    if (this.inFlight.has(name)) {
+    const previous = this.inFlight.get(name);
+    if (previous !== undefined) {
+      // A hung promise must never silence all future ticks. Do not start a
+      // second writer alongside it. Compose restarts the stateless worker.
+      if (this.now().getTime() - previous >= 4 * 60 * 60 * 1000) {
+        this.heartbeat?.recordFailure(name, 'timeout');
+        await this.recordPipelineRun({taskName:name, startedAt:new Date(previous),
+          finishedAt:this.now(),ok:false,error:new Error('task timeout'),counts:{stalled:1}});
+        console.error(`Stalled scheduler task: ${name}`);
+        this.exitFn(1);
+        return;
+      }
       console.log(`  ⏭  Skipping ${name}: previous run still in flight`);
       return;
     }
 
-    this.inFlight.add(name);
     const startedAt = this.now();
+    this.inFlight.set(name, startedAt.getTime());
     let ok = true;
     let error: unknown;
     let counts: Record<string, unknown> = {};
@@ -651,7 +664,8 @@ export class AIIntelScheduler {
   private async runFetch(sourceType: string): Promise<SchedulerTaskResult> {
     console.log(`📡 [${new Date().toISOString()}] Fetching ${sourceType}...`);
 
-    const sources = await this.sourceStore.getByType(sourceType);
+    const dueOnly = ['arxiv', 'bluesky', 'lesswrong'].includes(sourceType);
+    const sources = await this.sourceStore.getByType(sourceType, dueOnly);
     const results = await this.fetcher.fetchSources(sources);
 
     console.log(`  ✓ ${sourceType}: ${results.successful.length} fetched, ${results.failed.length} failed`);

@@ -5,16 +5,17 @@
 import { createHash } from 'node:crypto';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
-const DEEPSEEK_STAGES = ['filter', 'extraction', 'quote_backfill'] as const;
-const KIMI_STAGES = ['synthesis', 'hype_assessment', 'digest'] as const;
-const ALL_STAGES = [...DEEPSEEK_STAGES, ...KIMI_STAGES] as const;
+const DEEPSEEK_STAGES = ['quote_backfill'] as const;
+const MUSE_STAGES = ['synthesis', 'hype_assessment', 'digest'] as const;
+const ALL_STAGES = ['filter', 'extraction', ...DEEPSEEK_STAGES, ...MUSE_STAGES] as const;
 
 const DS_KEY = 'ds-test-key';
-const KIMI_KEY = 'kimi-test-key';
+const MUSE_KEY = 'muse-test-key';
 
 const REQUIRED_ENV = {
   DEEPSEEK_API_KEY: DS_KEY,
-  KIMI_CODING_API_KEY: KIMI_KEY,
+  HYPEDELTA_ZAI_PLAN_TOKEN: 'zai-test-key',
+  HYPEDELTA_OPENROUTER_API_KEY: MUSE_KEY,
 };
 
 class RecordingStore {
@@ -70,6 +71,7 @@ function makeRouter(
     env: { ...REQUIRED_ENV, ...opts.env },
     store,
     fetch: opts.fetch,
+    plan: (_key, _prompt, signal) => opts.fetch('fixture:plan', { signal }),
     timeoutMs: opts.timeoutMs ?? 50,
     maxResponseBytes: opts.maxResponseBytes ?? 2048,
     now: opts.now,
@@ -78,7 +80,7 @@ function makeRouter(
 }
 
 describe('stage lane pins', () => {
-  it('pins DeepSeek flash and Kimi k3 lanes immutably', async () => {
+  it('pins DeepSeek flash and GLM 5.4 and Muse lanes immutably', async () => {
     const { STAGE_LANES, STAGES } = await loadRouter();
     expect([...STAGES]).toEqual([...ALL_STAGES]);
     expect(Object.isFrozen(STAGE_LANES)).toBe(true);
@@ -88,49 +90,52 @@ describe('stage lane pins', () => {
       expect(Object.isFrozen(STAGE_LANES[stage])).toBe(true);
       expect(STAGE_LANES[stage]).toEqual({
         provider: 'deepseek',
-        model: 'deepseek-v4-flash',
+        model: 'deepseek-flash',
         credentialClass: 'deepseek_api_key',
         json: true,
       });
     }
 
     expect(STAGE_LANES.synthesis).toMatchObject({
-      provider: 'kimi-coding',
-      model: 'kimi-k3',
-      credentialClass: 'kimi_code_subscription',
+      provider: 'openrouter',
+      model: 'meta/muse-ember-1.1:free',
+      credentialClass: 'openrouter_free',
       json: true,
     });
     expect(STAGE_LANES.hype_assessment).toMatchObject({
-      provider: 'kimi-coding',
-      model: 'kimi-k3',
-      credentialClass: 'kimi_code_subscription',
+      provider: 'openrouter',
+      model: 'meta/muse-ember-1.1:free',
+      credentialClass: 'openrouter_free',
       json: true,
     });
     expect(STAGE_LANES.digest).toEqual({
-      provider: 'kimi-coding',
-      model: 'kimi-k3',
-      credentialClass: 'kimi_code_subscription',
+      provider: 'openrouter',
+      model: 'meta/muse-ember-1.1:free',
+      credentialClass: 'openrouter_free',
       json: false,
     });
 
     expect(() => {
       (STAGE_LANES as { filter: { model: string } }).filter.model = 'other';
     }).toThrow();
-    expect(STAGE_LANES.filter.model).toBe('deepseek-v4-flash');
+    expect(STAGE_LANES.filter.model).toBe('glm-5.4');
+    expect(STAGE_LANES.extraction).toBe(STAGE_LANES.filter);
   });
 });
 
 describe('loadModelRoutingConfig', () => {
-  it('requires only DEEPSEEK_API_KEY and KIMI_CODING_API_KEY from the given env object', async () => {
-    const { loadModelRoutingConfig, DEFAULT_DEEPSEEK_BASE_URL, DEFAULT_KIMI_CODING_BASE_URL } =
+  it('requires only DEEPSEEK_API_KEY from the given env object', async () => {
+    const { loadModelRoutingConfig, DEFAULT_DEEPSEEK_BASE_URL, DEFAULT_OPENROUTER_BASE_URL } =
       await loadRouter();
 
     expect(() => loadModelRoutingConfig({})).toThrow(/DEEPSEEK_API_KEY/i);
-    expect(() => loadModelRoutingConfig({ DEEPSEEK_API_KEY: DS_KEY })).toThrow(/KIMI_CODING_API_KEY/i);
-    expect(() => loadModelRoutingConfig({ KIMI_CODING_API_KEY: KIMI_KEY })).toThrow(/DEEPSEEK_API_KEY/i);
-    expect(() => loadModelRoutingConfig({ DEEPSEEK_API_KEY: '  ', KIMI_CODING_API_KEY: KIMI_KEY })).toThrow(
+    expect(() => loadModelRoutingConfig({ DEEPSEEK_API_KEY: DS_KEY })).not.toThrow();
+    expect(() => loadModelRoutingConfig({ HYPEDELTA_OPENROUTER_API_KEY: MUSE_KEY })).toThrow(
       /DEEPSEEK_API_KEY/i,
     );
+    expect(() =>
+      loadModelRoutingConfig({ DEEPSEEK_API_KEY: '  ', HYPEDELTA_OPENROUTER_API_KEY: MUSE_KEY }),
+    ).toThrow(/DEEPSEEK_API_KEY/i);
 
     const cfg = loadModelRoutingConfig({
       ...REQUIRED_ENV,
@@ -139,41 +144,41 @@ describe('loadModelRoutingConfig', () => {
       ANTHROPIC_API_KEY: 'anthropic-key',
     });
     expect(cfg.deepseekBaseUrl).toBe(DEFAULT_DEEPSEEK_BASE_URL);
-    expect(cfg.kimiCodingBaseUrl).toBe(DEFAULT_KIMI_CODING_BASE_URL);
+    expect(cfg.openrouterBaseUrl).toBe(DEFAULT_OPENROUTER_BASE_URL);
     expect(DEFAULT_DEEPSEEK_BASE_URL).toBe('https://api.deepseek.com');
-    expect(DEFAULT_KIMI_CODING_BASE_URL).toBe('https://api.kimi.com/coding/v1');
+    expect(DEFAULT_OPENROUTER_BASE_URL).toBe('https://openrouter.ai/api/v1');
 
     const serialized = JSON.stringify(cfg);
     expect(serialized).not.toMatch(/ds-test-key/);
-    expect(serialized).not.toMatch(/kimi-test-key/);
+    expect(serialized).not.toMatch(/muse-test-key/);
     expect(serialized).not.toMatch(/claude-token/);
     expect(serialized).not.toMatch(/glm-key/);
     expect(serialized).not.toMatch(/anthropic-key/);
     expect(cfg).not.toHaveProperty('DEEPSEEK_API_KEY');
-    expect(cfg).not.toHaveProperty('KIMI_CODING_API_KEY');
+    expect(cfg).not.toHaveProperty('HYPEDELTA_OPENROUTER_API_KEY');
   });
 
   it('does not read process.env and ignores env base URL overrides', async () => {
-    const { loadModelRoutingConfig, DEFAULT_DEEPSEEK_BASE_URL, DEFAULT_KIMI_CODING_BASE_URL } =
+    const { loadModelRoutingConfig, DEFAULT_DEEPSEEK_BASE_URL, DEFAULT_OPENROUTER_BASE_URL } =
       await loadRouter();
     const previousDs = process.env.DEEPSEEK_API_KEY;
-    const previousKimi = process.env.KIMI_CODING_API_KEY;
+    const previousMuse = process.env.HYPEDELTA_OPENROUTER_API_KEY;
     process.env.DEEPSEEK_API_KEY = 'from-process-ds';
-    process.env.KIMI_CODING_API_KEY = 'from-process-kimi';
+    process.env.HYPEDELTA_OPENROUTER_API_KEY = 'from-process-kimi';
     try {
       expect(() => loadModelRoutingConfig({})).toThrow(/DEEPSEEK_API_KEY/i);
       const cfg = loadModelRoutingConfig({
         ...REQUIRED_ENV,
         DEEPSEEK_BASE_URL: 'http://127.0.0.1:4150',
-        KIMI_CODING_BASE_URL: 'http://127.0.0.1:4151/coding/v1',
+        OPENROUTER_BASE_URL: 'http://127.0.0.1:4151/coding/v1',
       });
       expect(cfg.deepseekBaseUrl).toBe(DEFAULT_DEEPSEEK_BASE_URL);
-      expect(cfg.kimiCodingBaseUrl).toBe(DEFAULT_KIMI_CODING_BASE_URL);
+      expect(cfg.openrouterBaseUrl).toBe(DEFAULT_OPENROUTER_BASE_URL);
       expect(JSON.stringify(cfg)).not.toMatch(/127\.0\.0\.1/);
       expect(JSON.stringify(cfg)).not.toMatch(/from-process/);
     } finally {
       process.env.DEEPSEEK_API_KEY = previousDs;
-      process.env.KIMI_CODING_API_KEY = previousKimi;
+      process.env.HYPEDELTA_OPENROUTER_API_KEY = previousMuse;
     }
   });
 });
@@ -186,9 +191,7 @@ describe('hashPromptTemplate', () => {
     expect(hash).toBe(hashPromptTemplate('filter', '1'));
     expect(hash).not.toBe(hashPromptTemplate('filter', '2'));
     expect(hash).not.toBe(hashPromptTemplate('extraction', '1'));
-    expect(hash).not.toBe(
-      createHash('sha256').update('rendered prompt with source text').digest('hex'),
-    );
+    expect(hash).not.toBe(createHash('sha256').update('rendered prompt with source text').digest('hex'));
   });
 });
 
@@ -197,46 +200,37 @@ describe('StageModelRouter request contract', () => {
     vi.restoreAllMocks();
   });
 
-  it('sends filter to DeepSeek /chat/completions with json_object and the pinned model', async () => {
+  it('uses the pinned Coding Plan client for filtering with no HTTP request', async () => {
     const mod = await loadRouter();
-    const fetchMock = vi.fn(async () =>
+    const fetchMock = vi.fn();
+    const store = new RecordingStore();
+    const plan = vi.fn(async () =>
       jsonResponse(
-        chatPayload('deepseek-v4-flash', '{"relevant":true}', {
+        chatPayload('glm-5.4', '{"relevant":true}', {
           prompt_tokens: 10,
           completion_tokens: 5,
           total_tokens: 15,
         }),
       ),
     );
-    const { router, store } = makeRouter(mod, { fetch: fetchMock });
-
+    const router = new mod.StageModelRouter({ env: REQUIRED_ENV, store, plan, fetch: fetchMock });
     const result = await router.complete('filter', {
       messages: [{ role: 'user', content: 'classify this' }],
       promptTemplateId: 'filter',
       promptVersion: '1',
     });
-
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    const { url, init } = requestCall(fetchMock);
-    expect(url).toBe('https://api.deepseek.com/chat/completions');
-    expect(init.method).toBe('POST');
-    const headers = new Headers(init.headers);
-    expect(headers.get('content-type')).toMatch(/application\/json/i);
-    expect(headers.get('authorization')).toBe(`Bearer ${DS_KEY}`);
-    const body = JSON.parse(String(init.body));
-    expect(body.model).toBe('deepseek-v4-flash');
-    expect(body.messages).toEqual([{ role: 'user', content: 'classify this' }]);
-    expect(body.response_format).toEqual({ type: 'json_object' });
+    expect(plan).toHaveBeenCalledWith('zai-test-key', 'classify this', expect.any(AbortSignal));
+    expect(fetchMock).not.toHaveBeenCalled();
     expect(result.content).toBe('{"relevant":true}');
-    expect(JSON.stringify(result)).not.toMatch(/ds-test-key/);
+    expect(JSON.stringify(result)).not.toMatch(/zai-test-key/);
     expect(store.receipts).toHaveLength(1);
     expect(store.receipts[0]).toMatchObject({
       stage: 'filter',
-      requestedProvider: 'deepseek',
-      requestedModel: 'deepseek-v4-flash',
-      effectiveProvider: 'deepseek',
-      effectiveModel: 'deepseek-v4-flash',
-      credentialClass: 'deepseek_api_key',
+      requestedProvider: 'zai-plan',
+      requestedModel: 'glm-5.4',
+      effectiveProvider: 'zai-plan',
+      effectiveModel: 'glm-5.4',
+      credentialClass: 'zai_coding_plan',
       promptVersion: '1',
       promptHash: mod.hashPromptTemplate('filter', '1'),
       ok: true,
@@ -246,12 +240,12 @@ describe('StageModelRouter request contract', () => {
       totalTokens: 15,
     });
     expect(JSON.stringify(store.receipts[0])).not.toMatch(/classify this/);
-    expect(JSON.stringify(store.receipts[0])).not.toMatch(/ds-test-key/);
+    expect(JSON.stringify(store.receipts[0])).not.toMatch(/zai-test-key/);
   });
 
-  it('sends synthesis to Kimi coding /chat/completions as kimi-k3 with json_object and no temperature', async () => {
+  it('sends synthesis to OpenRouter /chat/completions as meta/muse-ember-1.1:free with json_object and no temperature', async () => {
     const mod = await loadRouter();
-    const fetchMock = vi.fn(async () => jsonResponse(chatPayload('kimi-k3', '{"delta":1}')));
+    const fetchMock = vi.fn(async () => jsonResponse(chatPayload('meta/muse-ember-1.1:free', '{"delta":1}')));
     const { router } = makeRouter(mod, { fetch: fetchMock });
 
     await router.complete('synthesis', {
@@ -262,19 +256,21 @@ describe('StageModelRouter request contract', () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const { url, init } = requestCall(fetchMock);
-    expect(url).toBe('https://api.kimi.com/coding/v1/chat/completions');
+    expect(url).toBe('https://openrouter.ai/api/v1/chat/completions');
     const body = JSON.parse(String(init.body));
-    expect(body.model).toBe('kimi-k3');
+    expect(body.model).toBe('meta/muse-ember-1.1:free');
     expect(body.response_format).toEqual({ type: 'json_object' });
     expect(body).not.toHaveProperty('temperature');
     expect(body).not.toHaveProperty('top_p');
     const headers = new Headers(init.headers);
-    expect(headers.get('authorization')).toBe(`Bearer ${KIMI_KEY}`);
+    expect(headers.get('authorization')).toBe(`Bearer ${MUSE_KEY}`);
   });
 
   it('omits temperature and response_format for digest markdown', async () => {
     const mod = await loadRouter();
-    const fetchMock = vi.fn(async () => jsonResponse(chatPayload('kimi-k3', '# Weekly digest\n\nHello')));
+    const fetchMock = vi.fn(async () =>
+      jsonResponse(chatPayload('meta/muse-ember-1.1:free', '# Weekly digest\n\nHello')),
+    );
     const { router, store } = makeRouter(mod, { fetch: fetchMock });
 
     const result = await router.complete('digest', {
@@ -284,32 +280,32 @@ describe('StageModelRouter request contract', () => {
     });
 
     const body = JSON.parse(String(requestCall(fetchMock).init.body));
-    expect(body.model).toBe('kimi-k3');
+    expect(body.model).toBe('meta/muse-ember-1.1:free');
     expect(body).not.toHaveProperty('temperature');
     expect(body).not.toHaveProperty('response_format');
     expect(result.content).toBe('# Weekly digest\n\nHello');
     expect(store.receipts[0]).toMatchObject({
       stage: 'digest',
-      requestedProvider: 'kimi-coding',
-      credentialClass: 'kimi_code_subscription',
+      requestedProvider: 'openrouter',
+      credentialClass: 'openrouter_free',
       ok: true,
     });
   });
 
   it('never sends credentials to env-supplied base URLs', async () => {
     const mod = await loadRouter();
-    const fetchMock = vi.fn(async () => jsonResponse(chatPayload('deepseek-v4-flash', '{}')));
+    const fetchMock = vi.fn(async () => jsonResponse(chatPayload('deepseek-flash', '{}')));
     const { router } = makeRouter(mod, {
       fetch: fetchMock,
       env: {
         DEEPSEEK_BASE_URL: 'http://127.0.0.1:4150/',
-        KIMI_CODING_BASE_URL: 'http://127.0.0.1:4151/coding/v1',
+        OPENROUTER_BASE_URL: 'http://127.0.0.1:4151/coding/v1',
       },
     });
 
-    await router.complete('extraction', {
+    await router.complete('quote_backfill', {
       messages: [{ role: 'user', content: '{}' }],
-      promptTemplateId: 'extraction',
+      promptTemplateId: 'quote_backfill',
       promptVersion: '1',
     });
 
@@ -327,9 +323,9 @@ describe('StageModelRouter fail-closed behavior', () => {
     const { router, store } = makeRouter(mod, { fetch: fetchMock });
 
     await expect(
-      router.complete('synthesis', {
+      router.complete('quote_backfill', {
         messages: [{ role: 'user', content: 'x' }],
-        promptTemplateId: 'synthesis',
+        promptTemplateId: 'quote_backfill',
         promptVersion: '1',
       }),
     ).rejects.toMatchObject({ errorClass: 'model_mismatch' });
@@ -339,23 +335,21 @@ describe('StageModelRouter fail-closed behavior', () => {
     expect(store.receipts[0]).toMatchObject({
       ok: false,
       errorClass: 'model_mismatch',
-      requestedModel: 'kimi-k3',
+      requestedModel: 'deepseek-flash',
       effectiveModel: 'kimi-k2',
-      effectiveProvider: 'kimi-coding',
+      effectiveProvider: 'deepseek',
     });
   });
 
   it('makes exactly one attempt on HTTP 5xx with no provider fallback', async () => {
     const mod = await loadRouter();
-    const fetchMock = vi.fn(async () =>
-      jsonResponse({ error: 'upstream exploded token=sekrit' }, 503),
-    );
+    const fetchMock = vi.fn(async () => jsonResponse({ error: 'upstream exploded token=sekrit' }, 503));
     const { router, store } = makeRouter(mod, { fetch: fetchMock });
 
     const thrown = await router
-      .complete('filter', {
+      .complete('quote_backfill', {
         messages: [{ role: 'user', content: 'source text that must not leak' }],
-        promptTemplateId: 'filter',
+        promptTemplateId: 'quote_backfill',
         promptVersion: '1',
       })
       .catch((err: unknown) => err as Error & { errorClass?: string });
@@ -372,7 +366,7 @@ describe('StageModelRouter fail-closed behavior', () => {
     expect(store.receipts[0]).toMatchObject({
       ok: false,
       errorClass: 'http_5xx',
-      stage: 'filter',
+      stage: 'quote_backfill',
     });
     expect(JSON.stringify(store.receipts[0])).not.toMatch(/sekrit/);
     expect(JSON.stringify(store.receipts[0])).not.toMatch(/source text/);
@@ -438,9 +432,9 @@ describe('StageModelRouter fail-closed behavior', () => {
     const { router, store } = makeRouter(mod, { fetch: fetchMock });
 
     const thrown = await router
-      .complete('extraction', {
+      .complete('quote_backfill', {
         messages: [{ role: 'user', content: 'source text that must not leak' }],
-        promptTemplateId: 'extraction',
+        promptTemplateId: 'quote_backfill',
         promptVersion: '1',
       })
       .then(
@@ -461,9 +455,9 @@ describe('StageModelRouter fail-closed behavior', () => {
     expect(store.receipts[0]).toMatchObject({
       ok: false,
       errorClass: thrown.errorClass,
-      stage: 'extraction',
+      stage: 'quote_backfill',
       requestedProvider: 'deepseek',
-      requestedModel: 'deepseek-v4-flash',
+      requestedModel: 'deepseek-flash',
       effectiveProvider: null,
       effectiveModel: null,
     });
@@ -479,9 +473,9 @@ describe('StageModelRouter fail-closed behavior', () => {
     const { router: nonJsonRouter, store: nonJsonStore } = makeRouter(mod, { fetch: nonJsonFetch });
 
     await expect(
-      nonJsonRouter.complete('filter', {
+      nonJsonRouter.complete('quote_backfill', {
         messages: [{ role: 'user', content: 'x' }],
-        promptTemplateId: 'filter',
+        promptTemplateId: 'quote_backfill',
         promptVersion: '1',
       }),
     ).rejects.toMatchObject({ errorClass: 'parse' });
@@ -491,19 +485,22 @@ describe('StageModelRouter fail-closed behavior', () => {
 
     const hugeFetch = vi.fn(
       async () =>
-        new Response('{"model":"deepseek-v4-flash","choices":[{"message":{"content":"{}"}}]}' + 'x'.repeat(3000), {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        }),
+        new Response(
+          '{"model":"deepseek-flash","choices":[{"message":{"content":"{}"}}]}' + 'x'.repeat(3000),
+          {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          },
+        ),
     );
     const { router: hugeRouter, store: hugeStore } = makeRouter(mod, {
       fetch: hugeFetch,
       maxResponseBytes: 64,
     });
     await expect(
-      hugeRouter.complete('filter', {
+      hugeRouter.complete('quote_backfill', {
         messages: [{ role: 'user', content: 'x' }],
-        promptTemplateId: 'filter',
+        promptTemplateId: 'quote_backfill',
         promptVersion: '1',
       }),
     ).rejects.toMatchObject({ errorClass: 'parse' });
@@ -513,13 +510,13 @@ describe('StageModelRouter fail-closed behavior', () => {
 
   it('rejects non-object content when json_object was requested', async () => {
     const mod = await loadRouter();
-    const fetchMock = vi.fn(async () => jsonResponse(chatPayload('deepseek-v4-flash', 'not an object')));
+    const fetchMock = vi.fn(async () => jsonResponse(chatPayload('deepseek-flash', 'not an object')));
     const { router, store } = makeRouter(mod, { fetch: fetchMock });
 
     await expect(
-      router.complete('filter', {
+      router.complete('quote_backfill', {
         messages: [{ role: 'user', content: 'x' }],
-        promptTemplateId: 'filter',
+        promptTemplateId: 'quote_backfill',
         promptVersion: '1',
       }),
     ).rejects.toMatchObject({ errorClass: 'parse' });
@@ -530,15 +527,15 @@ describe('StageModelRouter fail-closed behavior', () => {
 
   it('fails the model call when the sanitized receipt cannot be persisted', async () => {
     const mod = await loadRouter();
-    const fetchMock = vi.fn(async () => jsonResponse(chatPayload('deepseek-v4-flash', '{}')));
+    const fetchMock = vi.fn(async () => jsonResponse(chatPayload('deepseek-flash', '{}')));
     const store = new RecordingStore();
     store.failNext = true;
     const { router } = makeRouter(mod, { fetch: fetchMock, store });
 
     await expect(
-      router.complete('filter', {
+      router.complete('quote_backfill', {
         messages: [{ role: 'user', content: 'x' }],
-        promptTemplateId: 'filter',
+        promptTemplateId: 'quote_backfill',
         promptVersion: '1',
       }),
     ).rejects.toThrow(/ledger write failed/);
@@ -551,15 +548,13 @@ describe('StageModelRouter fail-closed behavior', () => {
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const info = vi.spyOn(console, 'info').mockImplementation(() => {});
-    const fetchMock = vi.fn(async () =>
-      jsonResponse({ error: 'provider-raw-body token=sekrit' }, 500),
-    );
+    const fetchMock = vi.fn(async () => jsonResponse({ error: 'provider-raw-body token=sekrit' }, 500));
     const { router } = makeRouter(mod, { fetch: fetchMock });
 
     await router
-      .complete('filter', {
+      .complete('quote_backfill', {
         messages: [{ role: 'user', content: 'secret-source-text' }],
-        promptTemplateId: 'filter',
+        promptTemplateId: 'quote_backfill',
         promptVersion: '1',
       })
       .catch(() => undefined);
@@ -569,7 +564,7 @@ describe('StageModelRouter fail-closed behavior', () => {
       .map((value) => String(value))
       .join('\n');
     expect(dumped).not.toMatch(/ds-test-key/);
-    expect(dumped).not.toMatch(/kimi-test-key/);
+    expect(dumped).not.toMatch(/muse-test-key/);
     expect(dumped).not.toMatch(/secret-source-text/);
     expect(dumped).not.toMatch(/provider-raw-body/);
     expect(dumped).not.toMatch(/token=sekrit/);
@@ -664,6 +659,7 @@ describe('StageModelRouter per-stage abort budget', () => {
         env: REQUIRED_ENV,
         store,
         fetch: fetchMock as unknown as typeof fetch,
+        plan: (_key, _prompt, signal) => (fetchMock as unknown as typeof fetch)('fixture:plan', { signal }),
       });
 
       const promise = router.complete(stage, {
@@ -676,9 +672,11 @@ describe('StageModelRouter per-stage abort budget', () => {
       await vi.advanceTimersByTimeAsync(expectedMs - 1);
       expect(store.receipts).toHaveLength(0);
       await vi.advanceTimersByTimeAsync(1);
+      const attempts = stage === 'quote_backfill' ? 1 : 2;
+      if (attempts === 2) await vi.advanceTimersByTimeAsync(expectedMs);
       await rejected;
-      expect(fetchMock).toHaveBeenCalledTimes(1);
-      expect(store.receipts).toHaveLength(1);
+      expect(fetchMock).toHaveBeenCalledTimes(attempts);
+      expect(store.receipts).toHaveLength(attempts);
       expect(store.receipts[0]).toMatchObject({
         ok: false,
         errorClass: 'timeout',
@@ -698,6 +696,7 @@ describe('StageModelRouter per-stage abort budget', () => {
       env: REQUIRED_ENV,
       store,
       fetch: fetchMock as unknown as typeof fetch,
+      plan: (_key, _prompt, signal) => (fetchMock as unknown as typeof fetch)('fixture:plan', { signal }),
       timeoutMs: 15,
     });
 
@@ -711,9 +710,10 @@ describe('StageModelRouter per-stage abort budget', () => {
     await vi.advanceTimersByTimeAsync(14);
     expect(store.receipts).toHaveLength(0);
     await vi.advanceTimersByTimeAsync(1);
+    await vi.advanceTimersByTimeAsync(90000);
     await rejected;
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(store.receipts).toHaveLength(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(store.receipts).toHaveLength(2);
   });
 
   it('ignores env timeout knobs on the production constructor path', async () => {
@@ -730,6 +730,7 @@ describe('StageModelRouter per-stage abort budget', () => {
       },
       store,
       fetch: fetchMock as unknown as typeof fetch,
+      plan: (_key, _prompt, signal) => (fetchMock as unknown as typeof fetch)('fixture:plan', { signal }),
     });
 
     const promise = router.complete('extraction', {
@@ -742,7 +743,126 @@ describe('StageModelRouter per-stage abort budget', () => {
     await vi.advanceTimersByTimeAsync(89_999);
     expect(store.receipts).toHaveLength(0);
     await vi.advanceTimersByTimeAsync(1);
+    await vi.advanceTimersByTimeAsync(90000);
     await rejected;
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('bounded fallback', () => {
+  it.each(['filter', 'extraction', 'synthesis', 'hype_assessment', 'digest'] as const)(
+    'links %s failures to just one fallback',
+    async (stage) => {
+      const mod = await loadRouter();
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(jsonResponse({}, 429))
+        .mockResolvedValueOnce(
+          jsonResponse(chatPayload('deepseek-flash', stage === 'digest' ? '# News' : '{}')),
+        );
+      const { router, store } = makeRouter(mod, { fetch: fetchMock });
+      await router.complete(stage, {
+        messages: [{ role: 'user', content: 'test' }],
+        promptTemplateId: stage,
+        promptVersion: '1',
+      });
+      expect(store.receipts).toMatchObject([
+        {
+          ok: false,
+          errorClass: 'rate_limit',
+          requestedProvider: mod.STAGE_LANES[stage].provider,
+          fallbackFor: null,
+        },
+        { ok: true, requestedProvider: 'deepseek', fallbackFor: 1 },
+      ]);
+      if (stage === 'filter' || stage === 'extraction')
+        expect(fetchMock.mock.calls[0][0]).toBe('fixture:plan');
+      else
+        expect(JSON.parse(fetchMock.mock.calls[0][1].body).provider).toEqual({
+          allow_fallbacks: false,
+          max_price: { prompt: 0, completion: 0 },
+        });
+      const init = fetchMock.mock.calls[1][1];
+      expect(init.redirect).toBe('error');
+      expect(new Headers(init.headers).get('authorization')).toBe('Bearer ' + DS_KEY);
+      expect(JSON.parse(init.body).response_format).toEqual(
+        stage === 'digest' ? undefined : { type: 'json_object' },
+      );
+    },
+  );
+  it('does not send another request if the primary receipt fails', async () => {
+    const mod = await loadRouter();
+    const fetchMock = vi.fn(async () => jsonResponse({}, 503));
+    const { router, store } = makeRouter(mod, { fetch: fetchMock });
+    store.failNext = true;
+    await expect(
+      router.complete('filter', {
+        messages: [{ role: 'user', content: 'test' }],
+        promptTemplateId: 'filter',
+        promptVersion: '1',
+      }),
+    ).rejects.toThrow('ledger');
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+  it('falls back on schema failures and rejects the second bad result', async () => {
+    const mod = await loadRouter();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse(chatPayload('glm-5.4', '{}')))
+      .mockResolvedValueOnce(jsonResponse(chatPayload('deepseek-flash', '{}')));
+    const { router, store } = makeRouter(mod, { fetch: fetchMock });
+    await expect(
+      router.complete('filter', {
+        messages: [{ role: 'user', content: 'test' }],
+        promptTemplateId: 'filter',
+        promptVersion: '1',
+        validate: () => false,
+      }),
+    ).rejects.toMatchObject({ errorClass: 'schema' });
+    expect(store.receipts.map((r) => r.errorClass)).toEqual(['schema', 'schema']);
+  });
+  it('records missing primary credentials without sending an anonymous request', async () => {
+    const mod = await loadRouter();
+    const fetchMock = vi.fn(async () => jsonResponse(chatPayload('deepseek-flash', '{}')));
+    const { router, store } = makeRouter(mod, {
+      fetch: fetchMock,
+      env: { HYPEDELTA_ZAI_PLAN_TOKEN: undefined },
+    });
+    await router.complete('filter', {
+      messages: [{ role: 'user', content: 'test' }],
+      promptTemplateId: 'filter',
+      promptVersion: '1',
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(store.receipts).toMatchObject([{ errorClass: 'auth' }, { ok: true, fallbackFor: 1 }]);
+  });
+});
+
+describe('filter output safety', () => {
+  it('uses the supplied indices and rejects duplicated indices', async () => {
+    const { PipelineModelAgent } = await import('../pipeline-model-agent');
+    const row = { topic: 'agents', relevance: 0.6, contentType: 'opinion', authorCategory: 'unknown' };
+    const complete = vi
+      .fn()
+      .mockResolvedValueOnce({
+        content: JSON.stringify({
+          assessments: [
+            { ...row, idx: 1 },
+            { ...row, idx: 0 },
+          ],
+        }),
+      })
+      .mockResolvedValueOnce({
+        content: JSON.stringify({
+          assessments: [
+            { ...row, idx: 0 },
+            { ...row, idx: 0 },
+          ],
+        }),
+      });
+    const agent = new PipelineModelAgent({ router: { complete } });
+    const items = [{ id: 1 }, { id: 2 }];
+    expect((await agent.filterContent(items)).assessments.map((a) => a.idx)).toEqual([0, 1]);
+    await expect(agent.filterContent(items)).rejects.toMatchObject({ errorClass: 'schema' });
   });
 });

@@ -59,7 +59,8 @@ jobs:
           export WORKER_RUN_INITIAL_CYCLE=false
           export DATABASE_URL="postgresql://ci_placeholder:ci-${{ github.run_id }}@127.0.0.1:1/ci_placeholder"
           export DEEPSEEK_API_KEY="ds-${{ github.run_id }}"
-          export KIMI_CODING_API_KEY="kimi-${{ github.run_id }}"
+          export HYPEDELTA_ZAI_PLAN_TOKEN="zai-${{ github.run_id }}"
+          export HYPEDELTA_OPENROUTER_API_KEY="openrouter-${{ github.run_id }}"
           export WORKER_HEARTBEAT_MAX_AGE_MS=600000
           worker_exit=0
           node dist/worker.js >/tmp/hd-worker-smoke.log 2>&1 || worker_exit=$?
@@ -142,7 +143,8 @@ jobs:
           DATABASE_URL: postgresql://ci:render-${{ github.run_id }}@postgres:5432/ai_intel
           TWITTER_API_KEY: ci_twitter_key
           DEEPSEEK_API_KEY: ds-${{ github.run_id }}
-          KIMI_CODING_API_KEY: kimi-${{ github.run_id }}
+          HYPEDELTA_ZAI_PLAN_TOKEN: zai-${{ github.run_id }}
+          HYPEDELTA_OPENROUTER_API_KEY: openrouter-${{ github.run_id }}
           CLAUDE_CODE_OAUTH_TOKEN: ci_claude_token
           ADMIN_PASSWORD: ci_admin_pass
           ADMIN_SESSION_SECRET: ci_admin_session
@@ -202,7 +204,8 @@ jobs:
             -e WORKER_RUN_INITIAL_CYCLE=false \
             -e DATABASE_URL="postgresql://ci:ci-${{ github.run_id }}@127.0.0.1:1/ci" \
             -e DEEPSEEK_API_KEY="ds-${{ github.run_id }}" \
-            -e KIMI_CODING_API_KEY="kimi-${{ github.run_id }}" \
+            -e HYPEDELTA_ZAI_PLAN_TOKEN="zai-${{ github.run_id }}" \
+            -e HYPEDELTA_OPENROUTER_API_KEY="openrouter-${{ github.run_id }}" \
             -e WORKER_HEARTBEAT_PATH="/tmp/hypedelta-hb/heartbeat.json" \
             -e WORKER_HEARTBEAT_MAX_AGE_MS=600000 \
             -v "$HB_DIR:/tmp/hypedelta-hb" \

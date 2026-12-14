@@ -366,6 +366,15 @@ describe("assessProductFreshness", () => {
     expect(result.ok).toBe(true);
   });
 
+  it("separates old backlog and detects stalled processing despite successful fetches", () => {
+    const status = snapshot({unprocessedCount: 10000, pending30dCount: 0, processingLatestSuccessAt: null});
+    expect(assessProductFreshness(status, NOW).reasons).not.toContain("BACKLOG_LARGE");
+    expect(assessProductFreshness(status, NOW).reasons).not.toContain("PROCESSING_STALE");
+    const result = assessProductFreshness({...status, pending30dCount: 1}, NOW);
+    expect(result.reasons).toContain("PROCESSING_STALE");
+    expect(result.ok).toBe(false);
+  });
+
   it("keeps backlog below 100 from appearing as BACKLOG_LARGE", () => {
     const result = assessProductFreshness(
       snapshot({ unprocessedCount: 99 }),

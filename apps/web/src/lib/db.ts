@@ -871,6 +871,7 @@ export async function getResearcherPredictions(
 // ============================================================================
 
 export interface ModelRoutingAttempt {
+  fallback: boolean;
   stage: string;
   requestedProvider: string;
   requestedModel: string;
@@ -1067,6 +1068,7 @@ const UNAVAILABLE_ROUTING: ModelRoutingStatus = {
 function mapRoutingAttempt(row: Record<string, unknown>): ModelRoutingAttempt {
   return {
     stage: String(row.stage ?? ""),
+    fallback: toBool(row.is_fallback) === true,
     requestedProvider: String(row.requested_provider ?? ""),
     requestedModel: String(row.requested_model ?? ""),
     effectiveProvider: toOptionalString(row.effective_provider),
@@ -1098,6 +1100,7 @@ async function getModelRoutingStatus(): Promise<ModelRoutingStatus> {
       query<Record<string, unknown>>(
         `SELECT
            stage,
+           (to_jsonb(model_attempts)->>'fallback_for') IS NOT NULL AS is_fallback,
            requested_provider,
            requested_model,
            effective_provider,
@@ -1153,8 +1156,10 @@ export async function getProductFreshnessSnapshot(): Promise<ProductFreshnessSta
       queryOne<{ latest: string | Date | null }>(
         `SELECT MAX(generated_at) as latest FROM synthesis_results`,
       ),
-      queryOne<{ unprocessed: string | number }>(
-        `SELECT COUNT(*) FILTER (WHERE processed_at IS NULL) as unprocessed FROM content`,
+      queryOne<{ unprocessed: string | number; recent: string | number }>(
+        `SELECT COUNT(*) FILTER (WHERE processed_at IS NULL) as unprocessed,
+                COUNT(*) FILTER (WHERE processed_at IS NULL AND published_at > NOW() - INTERVAL '30 days'
+                  AND published_at <= NOW()) AS recent FROM content`,
       ),
       query<{
         identifier: string;
@@ -1167,8 +1172,10 @@ export async function getProductFreshnessSnapshot(): Promise<ProductFreshnessSta
          WHERE is_active = true
          ORDER BY type, identifier`,
       ),
-      queryOne<{ latest_success: string | Date | null }>(
-        `SELECT MAX(finished_at) as latest_success FROM pipeline_runs WHERE ok = true`,
+      queryOne<{ latest_success: string | Date | null; processing_success: string | Date | null }>(
+        `SELECT MAX(finished_at) as latest_success,
+           MAX(finished_at) FILTER (WHERE task_name = 'processing') AS processing_success
+         FROM pipeline_runs WHERE ok = true`,
       ),
       queryOne<{
         finished_at: string | Date | null;
@@ -1200,6 +1207,8 @@ export async function getProductFreshnessSnapshot(): Promise<ProductFreshnessSta
   return {
     synthesisLatest: toIsoTimestamp(synthesis?.latest ?? null),
     unprocessedCount: toCount(content?.unprocessed),
+    pending30dCount: toCount(content?.recent ?? content?.unprocessed),
+    processingLatestSuccessAt: toIsoTimestamp(pipelineSuccess?.processing_success ?? null),
     activeSources,
     pipelineLatestSuccessAt: toIsoTimestamp(pipelineSuccess?.latest_success ?? null),
     pipelineLatestFinishedAt: toIsoTimestamp(pipelineLatest?.finished_at ?? null),

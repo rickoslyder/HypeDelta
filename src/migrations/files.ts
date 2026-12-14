@@ -207,4 +207,16 @@ CREATE INDEX IF NOT EXISTS idx_quote_backfill_attempts_run
     name: 'canonical_topic_taxonomy',
     sql: topicTaxonomySql(),
   },
+  {
+    version: '011',
+    name: 'model_attempt_fallbacks',
+    sql: `
+ALTER TABLE model_attempts DROP CONSTRAINT model_attempts_credential_class_check;
+ALTER TABLE model_attempts ADD CONSTRAINT model_attempts_credential_class_check CHECK (
+  credential_class IN ('deepseek_api_key', 'kimi_code_subscription', 'zai_coding_plan', 'openrouter_free')
+);
+ALTER TABLE model_attempts ADD COLUMN IF NOT EXISTS fallback_for BIGINT REFERENCES model_attempts(id);
+CREATE UNIQUE INDEX IF NOT EXISTS model_attempts_one_fallback ON model_attempts(fallback_for) WHERE fallback_for IS NOT NULL;
+`.trim(),
+  },
 ];

@@ -128,7 +128,7 @@ class BaseStore {
   private closing: Promise<void> | null = null;
 
   constructor(connectionString: string) {
-    this.pool = new Pool({ connectionString });
+    this.pool = new Pool({ connectionString, connectionTimeoutMillis: 10000, statement_timeout: 60000, query_timeout: 65000 });
   }
 
   async query<T>(sql: string, params?: any[], client?: DbClient): Promise<T[]> {
@@ -254,6 +254,7 @@ export class ContentStore extends BaseStore {
       FROM content c
       JOIN sources s ON c.source_id = s.id
       WHERE c.published_at > NOW() - make_interval(days => $1)
+        AND c.published_at <= NOW()
         AND c.processed_at IS NULL
       ORDER BY c.published_at ASC, c.id ASC
       LIMIT $2
@@ -365,9 +366,11 @@ export class ClaimStore extends BaseStore {
   async getRecent(days: number): Promise<ExtractedClaim[]> {
     const safeDays = Math.max(0, Math.floor(Number(days) || 0));
     return this.query<ExtractedClaim>(`
-      SELECT * FROM extracted_claims
-      WHERE extracted_at > NOW() - make_interval(days => $1)
-      ORDER BY extracted_at DESC
+      SELECT e.* FROM extracted_claims e JOIN content c ON e.content_id = c.id
+      WHERE e.extracted_at > NOW() - make_interval(days => $1)
+        AND c.published_at > NOW() - make_interval(days => $1)
+        AND c.published_at <= NOW()
+      ORDER BY e.extracted_at DESC
     `, [safeDays]);
   }
 
@@ -641,10 +644,11 @@ export class SourceStore extends BaseStore {
     `);
   }
   
-  async getByType(type: string): Promise<Source[]> {
+  async getByType(type: string, dueOnly = false): Promise<Source[]> {
     return this.query<Source>(`
-      SELECT * FROM sources
+      SELECT *, last_fetched AS "lastFetched", author_name AS "authorName" FROM sources
       WHERE type = $1 AND is_active = true
+      ${dueOnly ? 'AND (last_fetched IS NULL OR last_fetched <= NOW() - make_interval(hours => fetch_frequency_hours))' : ''}
       ORDER BY identifier
     `, [type]);
   }
@@ -658,7 +662,7 @@ export class SourceStore extends BaseStore {
   
   async getDueForFetch(): Promise<Source[]> {
     return this.query<Source>(`
-      SELECT * FROM sources
+      SELECT *, last_fetched AS "lastFetched", author_name AS "authorName" FROM sources
       WHERE is_active = true
         AND (
           last_fetched IS NULL

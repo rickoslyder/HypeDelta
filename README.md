@@ -3,24 +3,21 @@
 A comprehensive system for aggregating, extracting, and synthesizing AI research intelligence from researchers, critics, and thought leaders across the AI ecosystem.
 
 
-## Deploy (Dockerhost)
+## HypeDelta deployment
 
-- **Web image:** `docker build -f apps/web/Dockerfile -t hypedelta-web:latest .` (Node 20 + pnpm 9; CMD `node apps/web/server.js`)
-- **Prod compose:** `/srv/dockerdata/hypedelta` — Traefik labels only (disable `traefik/dynamic/hypedelta.yml` file provider to avoid duplicate routers)
-- **DB:** `ai-intel-postgres` on `ai-intel-network`; web uses `DATABASE_URL=...@ai-intel-postgres:5432/ai_intel`. Postgres host publish: `127.0.0.1:5432` only.
-- **Not connected** to Aegis geopolitical Intel briefings (separate product).
+The production stack lives on Dockerhost under `/srv/dockerdata/hypedelta`. Use the immutable images and existing volumes described in [the recovery guide](docs/worker-recovery.md). The web service and processing worker have separate health checks. This system is independent of the Aegis geopolitical briefings.
 
 ## Architecture
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────────┐
 │                              FETCH LAYER                                     │
-│  Twitter (Nitter RSS) │ Substacks │ YouTube │ Blogs │ Podcasts │ arXiv     │
+│  Twitter (TwitterAPI.io) │ Substacks │ YouTube │ Blogs │ Podcasts │ arXiv     │
 └─────────────────────────────────────┬───────────────────────────────────────┘
                                       │
                                       ▼
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│                           FILTER LAYER (GLM 4.7)                            │
+│                           FILTER LAYER (GLM 5.4)                            │
 │  • Relevance scoring (0-1)                                                  │
 │  • Topic classification                                                     │
 │  • Author categorization (lab-researcher, critic, independent)              │
@@ -29,7 +26,7 @@ A comprehensive system for aggregating, extracting, and synthesizing AI research
                                       │
                                       ▼
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│                        EXTRACTION LAYER (Claude Opus 4.5)                   │
+│                        EXTRACTION LAYER (GLM 5.4)                           │
 │  • Claim extraction (facts, predictions, hints, opinions, critiques)        │
 │  • Stance classification (bullish/bearish/neutral)                          │
 │  • Confidence assessment                                                    │
@@ -48,7 +45,7 @@ A comprehensive system for aggregating, extracting, and synthesizing AI research
                                       │
                                       ▼
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│                       SYNTHESIS LAYER (Claude Opus 4.5)                      │
+│                       SYNTHESIS LAYER (Muse Ember 1.1)                       │
 │  • Topic synthesis (lab consensus vs critic consensus)                       │
 │  • Hype delta calculation (overhyped/underhyped assessment)                 │
 │  • Prediction tracking                                                       │
@@ -56,137 +53,32 @@ A comprehensive system for aggregating, extracting, and synthesizing AI research
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
 
-## Claude Agent SDK Integration
+## Model routing
 
-This system leverages the **Claude Agent SDK** for orchestration. The SDK provides:
+| Stage | Primary | Fallback |
+|---|---|---|
+| Filtering and extraction | GLM 5.4 via Claude Code on the Z.ai Coding Plan | DeepSeek Flash |
+| Topic synthesis, hype assessment and digest | Muse Ember 1.1 via free-only OpenRouter | DeepSeek Flash |
+| Quote backfill | DeepSeek Flash | None |
+| Embeddings | Private Ollama, nomic-embed-text | None |
 
-### Skills (Filesystem-based)
-Skills are SKILL.md files in `.claude/skills/` that Claude automatically discovers and uses based on context.
-
-```
-.claude/skills/
-├── claim-extraction/
-│   └── SKILL.md          # Instructions for extracting claims
-├── hype-assessment/
-│   └── SKILL.md          # Instructions for assessing hype
-└── topic-synthesis/
-    └── SKILL.md          # Instructions for synthesizing topics
-```
-
-**SKILL.md format:**
-```markdown
----
-name: claim-extraction
-description: Extract structured claims, predictions, and hints from AI research content
----
-
-# Claim Extraction
-
-## Claim Types
-- **fact**: Assertion about current state
-- **prediction**: Forward-looking statement
-- **hint**: Implies unreleased work
-...
-```
-
-Skills are **NOT** programmatically created - they must be filesystem artifacts. The SDK loads them when `setting_sources=["user", "project"]` is set and `"Skill"` is in `allowed_tools`.
-
-### Subagents (Programmatic + Filesystem)
-Subagents can be defined either:
-
-1. **Programmatically** via `agents` parameter:
-```typescript
-const client = new ClaudeAgentClient({
-  agents: {
-    'claim-extractor': {
-      description: 'Extracts structured claims from AI research content',
-      prompt: 'You are a claim extraction specialist...',
-      tools: ['Read', 'Grep', 'Skill'],
-      model: 'opus'
-    }
-  }
-});
-```
-
-2. **As markdown files** in `.claude/agents/`:
-```markdown
----
-name: claim-extractor
-description: Extracts structured claims from AI research content
-tools: Read, Grep, Skill
-skills: claim-extraction
-model: opus
----
-
-You are a claim extraction specialist...
-```
-
-Subagents are invoked via the **Task tool**. They maintain isolated context and can run in parallel.
-
-### SDK Usage Pattern
-```typescript
-import { ClaudeAgentClient, AIIntelAgentFactory } from './agent-sdk-wrapper';
-
-// Initialize factory (creates skills + agents on filesystem)
-const factory = new AIIntelAgentFactory(process.cwd());
-await factory.initialize();
-
-// Get configured client
-const client = factory.getClient({
-  model: 'claude-opus-4-5-20250514'
-});
-
-// Run queries
-const result = await client.run('Analyze this content...');
-
-// Or parse JSON responses
-const claims = await client.runJson<ClaimResponse>('Extract claims from...');
-
-// Invoke specific subagent
-const synthesis = await client.invokeSubagent('synthesizer', 'Synthesize views on reasoning...');
-```
-
-## Model Strategy
-
-| Task | Model | Rationale |
-|------|-------|-----------|
-| Bulk filtering & classification | GLM 4.7 | Fast, cheap, good at classification |
-| Nuanced claim extraction | Claude Opus 4.5 | High reasoning, catches subtle hints |
-| Topic synthesis | Claude Opus 4.5 | Complex reasoning across multiple sources |
-| Hype assessment | Claude Opus 4.5 | Requires balanced judgment |
-| Embeddings | Ollama (local) | Free, fast, good enough for similarity |
-
-## Prerequisites
-
-- Node.js 20+
-- PostgreSQL 15+ with pgvector extension
-- Claude Code CLI with OAuth token (`CLAUDE_CODE_OAUTH_TOKEN`)
-- GLM API key (`GLM_API_KEY`) from Z.ai
-- yt-dlp installed (`pip install yt-dlp`)
-- Ollama running locally (optional, for embeddings)
+The worker uses a tool-free Claude Code session with a temporary home for each GLM request. Only the dedicated plan credential is passed to the client. The free Muse route has a zero price ceiling. Provider failures, model mismatches and invalid output allow one DeepSeek attempt. Each fallback references its failed primary in `model_attempts.fallback_for`. A receipt write failure aborts the call.
 
 ## Quick Start
 
-### 1. Clone and Install
+### 1. Install
+
+Use Node.js 20+, pnpm 10.33.0, PostgreSQL 16 with pgvector, yt-dlp and an Ollama service. Install the pinned client from the lockfile.
 
 ```bash
-cd ai-intel-extraction
-pnpm install
+pnpm install --frozen-lockfile
+node node_modules/@anthropic-ai/claude-code/install.cjs
+node_modules/@anthropic-ai/claude-code/bin/claude.exe --version
 ```
 
-### 2. Set Environment Variables
+### 2. Configure runtime credentials
 
-```bash
-# Required
-export DATABASE_URL="postgresql://user:pass@localhost:5432/ai_intel"
-export CLAUDE_CODE_OAUTH_TOKEN="your-claude-oauth-token"
-export GLM_API_KEY="your-glm-api-key"
-
-# Optional
-export GLM_BASE_URL="https://api.z.ai/v1"  # Default
-export OPENAI_API_KEY="sk-..."  # If using OpenAI embeddings
-export VOYAGE_API_KEY="..."     # If using Voyage embeddings
-```
+Supply the names in `.env.example` from private runtime storage. The worker requires `DEEPSEEK_API_KEY`. Supply `HYPEDELTA_ZAI_PLAN_TOKEN` and `HYPEDELTA_OPENROUTER_API_KEY` for the two primary routes. A missing primary credential produces a failed auth receipt and uses DeepSeek. Never substitute a metered Z.ai key. The web service needs no model credentials.
 
 ### 3. Initialize Database
 
@@ -339,13 +231,7 @@ await store.upsert({
 
 ### Custom Extraction
 
-Modify prompts in `src/prompts.ts` to adjust extraction behavior:
-
-- `FILTER_PROMPT`: GLM filtering/classification
-- `CLAIM_EXTRACTION_PROMPT`: Claude claim extraction
-- `TOPIC_SYNTHESIS_PROMPT`: Cross-source synthesis
-- `HYPE_ASSESSMENT_PROMPT`: Over/underhyped assessment
-- `DIGEST_PROMPT`: Weekly digest format
+Production prompts live in `src/pipeline-model-agent.ts` and `src/extraction.ts`. Bump the relevant stage version when changing a prompt. Test both successful and malformed responses through the router.
 
 ### Embedding Providers
 
@@ -453,11 +339,9 @@ export const tools = {
 
 ## Troubleshooting
 
-### Nitter instances failing
-Instances rotate frequently. Update `NITTER_INSTANCES` in `fetcher.ts` or fall back to yt-dlp.
+### Missing recent claims
 
-### Claude rate limits
-The system uses Claude Max via OAuth token. If hitting limits, reduce batch sizes or add delays.
+Check the processing timestamp, the 30-day backlog, per-stage model receipts and source watermarks in [the recovery guide](docs/worker-recovery.md). A healthy database or a recent feed fetch alone cannot confirm successful extraction.
 
 ### pgvector not found
 Ensure you're using the `pgvector/pgvector` Docker image or have installed the extension manually.

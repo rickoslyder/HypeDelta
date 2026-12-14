@@ -26,6 +26,7 @@ export type ModelErrorClass = (typeof MODEL_ERROR_CLASSES)[number];
 
 export interface ModelAttemptReceipt {
   stage: string;
+  fallbackFor?: number | null;
   requestedProvider: string;
   requestedModel: string;
   effectiveProvider: string | null;
@@ -131,7 +132,7 @@ export class PostgresModelAttemptStore implements ModelAttemptStore {
   private closed = false;
 
   constructor(connectionString: string) {
-    this.pool = new Pool({ connectionString });
+    this.pool = new Pool({ connectionString, connectionTimeoutMillis: 10000, query_timeout: 15000 });
   }
 
   async close(): Promise<void> {
@@ -159,9 +160,10 @@ export class PostgresModelAttemptStore implements ModelAttemptStore {
         error_class,
         prompt_tokens,
         completion_tokens,
-        total_tokens
+        total_tokens,
+        fallback_for
       ) VALUES (
-        $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16
+        $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17
       )
       RETURNING id
       `,
@@ -182,6 +184,7 @@ export class PostgresModelAttemptStore implements ModelAttemptStore {
         receipt.promptTokens,
         receipt.completionTokens,
         receipt.totalTokens,
+        receipt.fallbackFor ?? null,
       ],
     );
     return Number(result.rows[0].id);

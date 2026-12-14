@@ -36,7 +36,8 @@ const SRC = resolve(__dirname, '..');
 
 const REQUIRED_ENV = {
   DEEPSEEK_API_KEY: 'ds-test-key',
-  KIMI_CODING_API_KEY: 'kimi-test-key',
+  HYPEDELTA_ZAI_PLAN_TOKEN: 'zai-test-key',
+  HYPEDELTA_OPENROUTER_API_KEY: 'muse-test-key',
 };
 
 const STAGES = [
@@ -137,7 +138,7 @@ function productionSources(): Record<string, string> {
   };
 }
 
-describe('packet 2 production composition has no Claude/GLM requirement', () => {
+describe('packet 2 production composition has no legacy SDK requirement', () => {
   it('CLI, scheduler, orchestrator, and quote-backfill production paths do not import Claude Agent SDK or GLM', () => {
     const srcs = productionSources();
     for (const [name, src] of Object.entries(srcs)) {
@@ -167,9 +168,10 @@ describe('packet 2 production composition has no Claude/GLM requirement', () => 
     });
     expect(env).toEqual({
       DEEPSEEK_API_KEY: REQUIRED_ENV.DEEPSEEK_API_KEY,
-      KIMI_CODING_API_KEY: REQUIRED_ENV.KIMI_CODING_API_KEY,
+      HYPEDELTA_ZAI_PLAN_TOKEN: REQUIRED_ENV.HYPEDELTA_ZAI_PLAN_TOKEN,
+      HYPEDELTA_OPENROUTER_API_KEY: REQUIRED_ENV.HYPEDELTA_OPENROUTER_API_KEY,
     });
-    expect(Object.keys(env).sort()).toEqual(['DEEPSEEK_API_KEY', 'KIMI_CODING_API_KEY']);
+    expect(Object.keys(env).sort()).toEqual(['DEEPSEEK_API_KEY', 'HYPEDELTA_OPENROUTER_API_KEY', 'HYPEDELTA_ZAI_PLAN_TOKEN']);
     expect(env).not.toHaveProperty('DEEPSEEK_BASE_URL');
     expect(env).not.toHaveProperty('KIMI_CODING_BASE_URL');
 

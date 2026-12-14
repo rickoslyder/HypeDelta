@@ -1747,7 +1747,7 @@ describeIntegration('postgres.integration migration checksums', () => {
     }
   }
 
-  it('backfills checksums for recovered 001-009 rows and applies pending 010', async () => {
+  it('backfills checksums for recovered 001-009 rows and applies pending 010 and 011', async () => {
     assertCiPostgresTarget(connectionString);
     const recovered = MIGRATIONS.filter((migration) => migration.version <= '009');
     expect(recovered.map((m) => m.version)).toEqual([
@@ -1761,7 +1761,7 @@ describeIntegration('postgres.integration migration checksums', () => {
       '008',
       '009',
     ]);
-    expect(MIGRATIONS.at(-1)?.version).toBe('010');
+    expect(MIGRATIONS.slice(9,11).map(m => m.version)).toEqual(['010','011']);
     await installLegacyCatalog(recovered.map((m) => ({ version: m.version, name: m.name })));
 
     await applyMigrations(adminPool);

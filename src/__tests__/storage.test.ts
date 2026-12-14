@@ -802,3 +802,15 @@ describe('PredictionTracker', () => {
     });
   });
 });
+
+describe('fresh evidence boundaries', () => {
+  it('requires both publication and extraction recency for synthesis', async () => {
+    mockQuery.mockResolvedValueOnce({rows:[]});
+    const claims = new ClaimStore('postgresql://localhost/test');
+    await claims.getRecent(7);
+    const sql = mockQuery.mock.calls.at(-1)![0];
+    expect(sql).toContain('c.published_at > NOW()');
+    expect(sql).toContain('e.extracted_at > NOW()');
+    expect(sql).toContain('c.published_at <= NOW()');
+  });
+});

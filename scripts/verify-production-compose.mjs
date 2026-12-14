@@ -23,7 +23,7 @@ const PG_IMAGE_ALLOWED = 'pgvector/pgvector:pg16';
 /** Secret env keys that must exist after render (values never printed). */
 const REQUIRED_SECRET_ENV = {
   postgres: ['POSTGRES_PASSWORD'],
-  worker: ['DATABASE_URL', 'TWITTER_API_KEY', 'DEEPSEEK_API_KEY', 'KIMI_CODING_API_KEY'],
+  worker: ['DATABASE_URL', 'TWITTER_API_KEY', 'DEEPSEEK_API_KEY'],
   web: ['DATABASE_URL', 'ADMIN_PASSWORD', 'ADMIN_SESSION_SECRET'],
 };
 
@@ -34,6 +34,9 @@ const FORBIDDEN_WORKER_ENV = [
   'ANTHROPIC_API_KEY',
   'DEEPSEEK_BASE_URL',
   'KIMI_CODING_BASE_URL',
+  'KIMI_CODING_API_KEY',
+  'OPENROUTER_BASE_URL',
+  'ZAI_BASE_URL',
 ];
 
 /**

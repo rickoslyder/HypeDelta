@@ -28,6 +28,7 @@ export type FreshnessReasonCode =
   | "SYNTHESIS_MISSING"
   | "SYNTHESIS_STALE"
   | "SOURCES_OVERDUE"
+  | "PROCESSING_STALE"
   | "BACKLOG_LARGE"
   | "PIPELINE_NO_RECENT_SUCCESS"
   | "FETCH_NO_RECENT_SUCCESS"
@@ -46,6 +47,8 @@ export interface ProductFreshnessSource {
 export interface ProductFreshnessStatus {
   synthesisLatest: string | null;
   unprocessedCount: number;
+  pending30dCount?: number;
+  processingLatestSuccessAt?: string | null;
   activeSources: ProductFreshnessSource[];
   pipelineLatestSuccessAt: string | null;
   pipelineLatestFinishedAt: string | null;
@@ -139,7 +142,11 @@ export function assessProductFreshness(
     reasons.push("SOURCES_OVERDUE");
   }
 
-  if (pendingCount >= LARGE_BACKLOG_THRESHOLD) {
+  const recent = status.pending30dCount ?? pendingCount;
+  if (recent > 0 && status.processingLatestSuccessAt !== undefined && olderThanSlo(status.processingLatestSuccessAt, now)) {
+    reasons.push("PROCESSING_STALE");
+  }
+  if (recent >= LARGE_BACKLOG_THRESHOLD) {
     reasons.push("BACKLOG_LARGE");
   }
 
@@ -156,6 +163,7 @@ export function assessProductFreshness(
   const hasStale =
     reasons.includes("SYNTHESIS_MISSING") ||
     reasons.includes("SYNTHESIS_STALE") ||
+    reasons.includes("PROCESSING_STALE") ||
     reasons.includes("PIPELINE_NO_RECENT_SUCCESS") ||
     reasons.includes("FETCH_NO_RECENT_SUCCESS");
   const hasDegraded =

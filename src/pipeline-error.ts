@@ -55,6 +55,12 @@ export function classifyPipelineError(err: unknown): PipelineErrorClass {
   const shape = asErrorShape(err);
   if (!shape) return 'unknown';
 
+  if (shape.name === 'ModelRoutingError') {
+    const kind = (err as { errorClass?: PipelineErrorClass }).errorClass;
+    if (kind && PIPELINE_ERROR_CLASSES.includes(kind)) return kind;
+    return 'provider';
+  }
+
   const code = (shape.code ?? '').toUpperCase();
   const name = shape.name ?? '';
   const message = (shape.message ?? '').toLowerCase();

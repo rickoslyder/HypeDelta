@@ -111,7 +111,7 @@ export class PipelineRunStore {
   private pool: PoolType;
 
   constructor(connectionString: string) {
-    this.pool = new Pool({ connectionString });
+    this.pool = new Pool({ connectionString, connectionTimeoutMillis: 5000, query_timeout: 5000 });
   }
 
   async record(input: PipelineRunRecordInput): Promise<number> {
@@ -177,7 +177,7 @@ export class SourceFetchAttemptStore {
   private pool: PoolType;
 
   constructor(connectionString: string) {
-    this.pool = new Pool({ connectionString });
+    this.pool = new Pool({ connectionString, connectionTimeoutMillis: 5000, query_timeout: 5000 });
   }
 
   async record(input: SourceFetchAttemptInput): Promise<number> {

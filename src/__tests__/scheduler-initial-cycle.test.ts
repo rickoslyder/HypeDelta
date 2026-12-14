@@ -173,6 +173,9 @@ describe('scheduler initial cycle + heartbeat', () => {
     expect(logged).toMatch(/Scheduler running/i);
     // Recurring schedules still installed (setInterval used for fetch/process/etc.)
     expect((scheduler as unknown as { timers: Map<string, unknown> }).timers.size).toBeGreaterThan(0);
+    for (const type of ["arxiv", "lesswrong", "bluesky"]) {
+      expect((scheduler as any).timers.has("fetch-" + type)).toBe(true);
+    }
 
     logSpy.mockRestore();
   });

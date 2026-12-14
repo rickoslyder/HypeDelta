@@ -459,3 +459,23 @@ describe('scheduler fetch error redaction', () => {
     errorSpy.mockRestore();
   });
 });
+
+describe('restored scheduler paths', () => {
+  it('records and terminates a stuck worker without admitting a concurrent writer', async () => {
+    const { AIIntelScheduler } = await import('../scheduler');
+    const exitFn = vi.fn();
+    const record = vi.fn().mockResolvedValue(1);
+    let time = 0;
+    const scheduler = new AIIntelScheduler({ exitFn, now: () => new Date(time), pipelineRunStore: {record} });
+    let finish!: () => void;
+    const first = scheduler.runTask('processing', () => new Promise<void>(resolve => {finish = resolve;}));
+    time = 4 * 3600000;
+    const second = vi.fn();
+    await scheduler.runTask('processing', second);
+    expect(second).not.toHaveBeenCalled();
+    expect(record).toHaveBeenCalledWith(expect.objectContaining({taskName:'processing',ok:false,counts:{stalled:1}}));
+    expect(exitFn).toHaveBeenCalledWith(1);
+    finish();
+    await first;
+  });
+});

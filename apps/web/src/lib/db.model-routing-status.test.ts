@@ -38,6 +38,7 @@ function mentionsTable(sql: unknown, table: string): boolean {
 const ATTEMPT_ALLOWED_KEYS = [
   "stage",
   "requestedProvider",
+  "fallback",
   "requestedModel",
   "effectiveProvider",
   "effectiveModel",
@@ -119,6 +120,7 @@ describe("getSystemStatus model routing telemetry", () => {
             {
               stage: "filter",
               requested_provider: "deepseek",
+              is_fallback: true,
               requested_model: "deepseek-v4-flash",
               effective_provider: "deepseek",
               effective_model: "deepseek-v4-flash",
@@ -157,6 +159,7 @@ describe("getSystemStatus model routing telemetry", () => {
     expect(status.routing.recent[0]).toEqual({
       stage: "filter",
       requestedProvider: "deepseek",
+      fallback: true,
       requestedModel: "deepseek-v4-flash",
       effectiveProvider: "deepseek",
       effectiveModel: "deepseek-v4-flash",
@@ -170,6 +173,7 @@ describe("getSystemStatus model routing telemetry", () => {
     expect(status.routing.recent[1]).toEqual({
       stage: "synthesis",
       requestedProvider: "kimi-coding",
+      fallback: false,
       requestedModel: "kimi-k3",
       effectiveProvider: null,
       effectiveModel: null,

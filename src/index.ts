@@ -4,11 +4,11 @@ import { randomUUID } from "node:crypto";
  *
  * Pipeline:
  * 1. INGEST: Raw content from fetchers → preprocessing
- * 2. FILTER: StageModelRouter (deepseek-v4-flash)
- * 3. EXTRACT: StageModelRouter (deepseek-v4-flash)
+ * 2. FILTER: StageModelRouter (glm-5.4)
+ * 3. EXTRACT: StageModelRouter (glm-5.4)
  * 4. ENRICH: Add embeddings, cross-references, topic tags
- * 5. SYNTHESIZE / HYPE: StageModelRouter (kimi-k3)
- * 6. OUTPUT: digest via StageModelRouter (kimi-k3 markdown)
+ * 5. SYNTHESIZE / HYPE: StageModelRouter (Muse Ember 1.1)
+ * 6. OUTPUT: digest via StageModelRouter (Muse Ember 1.1 markdown)
  */
 
 import { ContentStore, ClaimStore, SynthesisStore, type EnrichedClaim } from './storage';
@@ -181,6 +181,7 @@ export class AIIntelOrchestrator {
       syntheses.push(synthesis);
     }
     
+    if (!syntheses.length) throw new Error('No current evidence for synthesis');
     const hypeAssessment = await this.generateHypeAssessment(syntheses);
     
     let digest: string | null = null;
@@ -376,8 +377,8 @@ export class AIIntelOrchestrator {
         try {
           const embedding = await this.embeddings.embed(claim.claimText);
           (claim as any).embedding = embedding;
-        } catch (e) {
-          console.warn(`Failed to embed claim: ${e}`);
+        } catch {
+          console.warn('Embedding unavailable for claim');
         }
       }));
     }
